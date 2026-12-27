@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: windows-x64
+          - runner: ubuntu-24.04
+            platform: linux-x64
+          - runner: macos-15
+            platform: macos-universal
+    env:
+      ARCHIVE: Rustel-${{ matrix.platform }}.zip
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Collect dependency notices
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --locked --format-version 1 --filter-platform (rustc --print host-tuple) | ConvertFrom-Json -AsHashtable
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          function Copy-LicenseFiles($crate, $pattern, $folder) {
+            $package = $metadata.packages | Where-Object name -eq $crate
+            $files = Get-Item -Path (Join-Path (Split-Path $package.manifest_path) $pattern)
+            if (!$files) { throw "Missing notices for $crate" }
+            $dir = New-Item -ItemType Directory -Path "licenses/$folder" -Force
+            $files | Copy-Item -Destination $dir.FullName
+          }
+          Copy-LicenseFiles rustel-engine ../../NOTICE.md rustel
+          Copy-LicenseFiles rustel-engine ../../LICENSE rustel
+          Copy-LicenseFiles rustel-core LICENSE-* rustel/crates/core
+          Copy-LicenseFiles rustel-jsruntime LICENSE-* rustel/crates/jsruntime
+          Copy-LicenseFiles epaint_default_fonts fonts/*.txt epaint_default_fonts
+          Copy-LicenseFiles rfd LICENSE rfd
+          Copy-LicenseFiles vst3 LICENSE-* vst3
+
+      - name: Build Windows VST3
+        if: runner.os == 'Windows'
+        run: |
+          $env:CL = "/DNDEBUG"
+          $env:RUSTFLAGS = "--remap-path-prefix=$HOME=deps --remap-path-prefix=$PWD=."
+          cargo build --locked --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dir = "Rustel.vst3/Contents/x86_64-win"
+          New-Item -ItemType Directory -Path $dir -Force
+          Copy-Item target/release/rustel_plugin.dll "$dir/Rustel.vst3"
+          Compress-Archive -Path Rustel.vst3,LICENSE,README.md,licenses -DestinationPath $env:ARCHIVE
+
+      - name: Build Linux VST3
+        if: runner.os == 'Linux'
+        run: |
+          export CFLAGS="-ffile-prefix-map=$HOME=deps -ffile-prefix-map=$PWD=."
+          export RUSTFLAGS="--remap-path-prefix=$HOME=deps --remap-path-prefix=$PWD=."
+          cargo build --locked --release
+          install -D target/release/librustel_plugin.so Rustel.vst3/Contents/x86_64-linux/Rustel.so
+          zip -qr "$ARCHIVE" Rustel.vst3 LICENSE README.md licenses
+
+      - name: Build universal macOS VST3
+        if: runner.os == 'macOS'
+        run: |
+          export CFLAGS="-ffile-prefix-map=$HOME=deps -ffile-prefix-map=$PWD=."
+          export RUSTFLAGS="--remap-path-prefix=$HOME=deps --remap-path-prefix=$PWD=."
+          rustup target add x86_64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin --target x86_64-apple-darwin
+          dir=Rustel.vst3/Contents
+          mkdir -p "$dir/MacOS"
+          lipo -create target/{aarch64,x86_64}-apple-darwin/release/librustel_plugin.dylib -output "$dir/MacOS/Rustel"
+          version=$(cargo pkgid --locked)
+          plist="$dir/Info.plist"
+          plutil -create xml1 "$plist"
+          plutil -insert CFBundleIdentifier -string cc.rustel.vst3 "$plist"
+          plutil -insert CFBundleName -string Rustel "$plist"
+          plutil -insert CFBundleExecutable -string Rustel "$plist"
+          plutil -insert CFBundlePackageType -string BNDL "$plist"
+          plutil -insert CFBundleShortVersionString -string "${version##*@}" "$plist"
+          plutil -insert CFBundleVersion -string "${version##*@}" "$plist"
+          codesign --force --sign - Rustel.vst3
+          codesign --verify --strict Rustel.vst3
+          zip -qr "$ARCHIVE" Rustel.vst3 LICENSE README.md licenses
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.platform }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          merge-multiple: true
+      - name: Publish VST3 bundles
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum *.zip > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Rustel $GITHUB_REF_NAME" --notes "Extract the ZIP for your system. Copy Rustel.vst3 to your VST3 folder." \
+            *.zip SHA256SUMS

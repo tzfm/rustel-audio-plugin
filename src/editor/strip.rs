@@ -1,0 +1,284 @@
+use std::sync::atomic::Ordering;
+
+use egui::{
+    Align2, Color32, DragValue, FontId, Key, Rect, RichText, Sense, Shape, Stroke, Ui, Vec2,
+    WidgetInfo, pos2, vec2,
+};
+use nice_plug::prelude::*;
+use rustel_engine::audio::MAX_ORBITS;
+
+use super::{Palette, button, set};
+use crate::pattern::{Controls, Monitor};
+
+pub(super) fn orbits(
+    ui: &mut Ui,
+    p: Palette,
+    monitor: &Monitor,
+    assigned: &[bool; MAX_ORBITS],
+    levels: &mut [f32; MAX_ORBITS],
+) {
+    let rect = ui.max_rect();
+    let y = rect.center().y;
+    let painter = ui.painter();
+    painter.hline(rect.x_range(), rect.bottom(), (1., p.edge));
+    painter.text(
+        pos2(rect.left() + 18., y),
+        Align2::LEFT_CENTER,
+        "ORBITS",
+        FontId::monospace(10.),
+        p.muted,
+    );
+    let step = (rect.width() - 78.) / MAX_ORBITS as f32;
+    for (i, level) in levels.iter_mut().enumerate() {
+        let peak = f32::from_bits(monitor.orbits[i].swap(0, Ordering::Relaxed));
+        *level = peak.max(*level * 0.86);
+        let db = 20. * level.log10();
+        let color = if db >= -1. {
+            p.red
+        } else if db >= -6. {
+            p.yellow
+        } else {
+            p.green
+        };
+        let x = rect.left() + 77. + i as f32 * step;
+        painter.text(
+            pos2(x + 4., y),
+            Align2::RIGHT_CENTER,
+            i,
+            FontId::monospace(10.),
+            if assigned[i] || db >= -48. {
+                p.accent
+            } else {
+                p.muted
+            },
+        );
+        for (j, threshold) in [-48., -24., -12., -3.].into_iter().enumerate() {
+            let cell = Rect::from_center_size(pos2(x + 10. + j as f32 * 5., y), vec2(3., 8.));
+            painter.rect_filled(cell, 1, if db >= threshold { color } else { p.edge });
+        }
+    }
+}
+
+pub(super) fn show(
+    ui: &mut Ui,
+    p: Palette,
+    params: &Controls,
+    setter: &ParamSetter<'_>,
+    monitor: &Monitor,
+    levels: &mut [f32; 2],
+) {
+    let rect = ui.max_rect();
+    let y = rect.center().y;
+    let x = rect.left() + 18.;
+    let right = rect.right() - 18.;
+    let synced = params.sync.value();
+    let sync_button = button(
+        ui,
+        Rect::from_center_size(pos2(x + 29., y), vec2(58., 27.)),
+        if synced { "HOST" } else { "SYNC" },
+        synced,
+        p,
+    );
+    if sync_button
+        .on_hover_text(if synced {
+            "Following the DAW tempo. Click for manual BPM."
+        } else {
+            "Follow the DAW tempo"
+        })
+        .clicked()
+    {
+        set(setter, &params.sync, !synced);
+    }
+    let mut tempo = params.tempo.value();
+    let tempo_rect = Rect::from_center_size(pos2(x + 102., y), vec2(72., 28.));
+    if synced {
+        ui.painter().text(
+            tempo_rect.center(),
+            Align2::CENTER_CENTER,
+            format!("{:.1}", monitor.tempo()),
+            FontId::monospace(18.),
+            p.accent,
+        );
+    } else {
+        let response = ui.place(
+            tempo_rect,
+            DragValue::new(&mut tempo)
+                .range(20.0..=400.0)
+                .speed(0.2)
+                .fixed_decimals(1),
+        );
+        if response.drag_started() {
+            setter.begin_set_parameter(&params.tempo);
+        }
+        if response.changed() {
+            if response.dragged() {
+                setter.set_parameter(&params.tempo, tempo);
+            } else {
+                set(setter, &params.tempo, tempo);
+            }
+        }
+        if response.drag_stopped() {
+            setter.end_set_parameter(&params.tempo);
+        }
+    }
+    ui.painter().text(
+        pos2(x + 144., y),
+        Align2::LEFT_CENTER,
+        "BPM",
+        FontId::monospace(11.),
+        if synced { p.accent } else { p.muted },
+    );
+    for xx in [x + 185., right - 237.] {
+        ui.painter().vline(xx, y - 22.0..=y + 22., (1., p.edge));
+    }
+    let start = x + 205.;
+    let end = right - 257.;
+    let cycle = monitor.position();
+    let running = monitor.running.load(Ordering::Relaxed);
+    let painter = ui.painter();
+    painter.text(
+        pos2(start, y - 11.),
+        Align2::LEFT_CENTER,
+        "CYCLE",
+        FontId::monospace(11.),
+        p.muted,
+    );
+    painter.text(
+        pos2(end, y - 11.),
+        Align2::RIGHT_CENTER,
+        format!("{cycle:.2}"),
+        FontId::monospace(14.),
+        p.fg,
+    );
+    let step = (end - start) / 16.;
+    for i in 0..16 {
+        let xx = start + i as f32 * step;
+        let color = if running && i == (cycle.rem_euclid(1.) * 16.) as usize {
+            p.accent
+        } else if i % 4 == 0 {
+            p.muted
+        } else {
+            p.edge
+        };
+        painter.rect_filled(
+            Rect::from_min_size(pos2(xx, y + 6.), vec2(step - 2., 9.)),
+            1,
+            color,
+        );
+    }
+
+    output(ui, pos2(right - 189., y - 8.), &params.gain, setter, p);
+    let width = 132.;
+    for (i, level) in levels.iter_mut().enumerate() {
+        let peak = f32::from_bits(monitor.peaks[i].swap(0, Ordering::Relaxed));
+        *level = peak.max(*level * 0.85);
+        let yy = y - 12. + i as f32 * 10.;
+        let bar = Rect::from_min_size(pos2(right - width, yy), vec2(width, 6.));
+        let painter = ui.painter();
+        painter.rect_filled(bar, 1, p.bg);
+        let amount = ((20. * level.log10() + 48.) / 54.).clamp(0., 1.);
+        let color = if *level > 1. { p.red } else { p.green };
+        painter.rect_filled(
+            Rect::from_min_size(bar.min, vec2(width * amount, 6.)),
+            1,
+            color,
+        );
+    }
+    for (offset, label) in [(0., "-48"), (0.44, "-24"), (0.89, "0")] {
+        ui.painter().text(
+            pos2(right - width + offset * width, y + 15.),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::monospace(10.),
+            p.muted,
+        );
+    }
+}
+
+fn output(
+    ui: &mut Ui,
+    center: egui::Pos2,
+    param: &FloatParam,
+    setter: &ParamSetter<'_>,
+    p: Palette,
+) {
+    let response = ui.interact(
+        Rect::from_center_size(center, Vec2::splat(46.)),
+        ui.scope_id().with("output"),
+        Sense::click_and_drag(),
+    );
+    let current = param.unmodulated_normalized_value();
+    response.widget_info(|| {
+        WidgetInfo::slider(ui.is_enabled(), f64::from(param.value()), param.name())
+    });
+    if response.drag_started() {
+        setter.begin_set_parameter(param);
+    }
+    if response.dragged() {
+        let speed = if ui.input(|i| i.modifiers.shift) {
+            0.001
+        } else {
+            0.006
+        };
+        setter.set_parameter_normalized(
+            param,
+            (current - response.drag_delta().y * speed).clamp(0., 1.),
+        );
+    }
+    if response.drag_stopped() {
+        setter.end_set_parameter(param);
+    }
+    if response.double_clicked() {
+        set(setter, param, param.default_plain_value());
+    }
+    if response.has_focus() {
+        let step = ui.input(|i| {
+            i32::from(i.key_pressed(Key::ArrowUp)) - i32::from(i.key_pressed(Key::ArrowDown))
+        });
+        if step != 0 {
+            set(
+                setter,
+                param,
+                param.preview_plain((current + step as f32 * 0.01).clamp(0., 1.)),
+            );
+        }
+    }
+    let painter = ui.painter();
+    let point = |t: f32| Vec2::angled(std::f32::consts::PI * (0.75 + 1.5 * t));
+    let arc = |from: f32, to: f32, color: Color32| {
+        let points = (0..=36)
+            .map(|i| center + point(from + (to - from) * i as f32 / 36.) * 19.)
+            .collect();
+        painter.add(Shape::line(points, Stroke::new(2.5, color)));
+    };
+    arc(0., 1., p.edge);
+    arc(0., current, p.accent);
+    painter.circle_filled(center, 15., p.bg);
+    painter.circle_stroke(
+        center,
+        15.,
+        (
+            1.,
+            if response.hovered() || response.has_focus() {
+                p.accent
+            } else {
+                p.edge
+            },
+        ),
+    );
+    painter.line_segment(
+        [center + point(current) * 6., center + point(current) * 13.],
+        (2., p.fg),
+    );
+    painter.text(
+        center + vec2(0., 26.),
+        Align2::CENTER_CENTER,
+        format!("{:.1} dB", param.value()),
+        FontId::monospace(11.),
+        p.fg,
+    );
+    response.on_hover_text(RichText::new(format!(
+        "{} · Drag vertically · Shift for fine control · Double-click to reset",
+        param.name()
+    )));
+}

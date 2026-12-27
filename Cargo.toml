@@ -1,0 +1,41 @@
+[package]
+name = "rustel-plugin"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/tzfm/rustel-audio-plugin"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nice-plug = { version = "0.4.2", default-features = false, features = ["editor", "vst3"] }
+nice-plug-egui = "0.6"
+egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
+rustel-engine = { git = "https://github.com/tzfm/rustel", rev = "e748fb5b6493b99bb92985409db450d286e0a55b", features = ["session"] }
+rustel-runtime = { git = "https://github.com/tzfm/rustel", rev = "e748fb5b6493b99bb92985409db450d286e0a55b", default-features = false }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+crossbeam-queue = "0.3"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+unwrap_used = "warn"
+panic_in_result_fn = "warn"
+clone_on_ref_ptr = "warn"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+panic = "unwind"
+
+[profile.local]
+inherits = "release"
+lto = false
+incremental = true
+opt-level = 2
