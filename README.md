@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
-  <img src="docs/assets/logo-light.svg" alt="rustel" width="296">
+  <img src="docs/assets/logo-light.svg" alt="Rustel Audio Plugin" width="296">
 </picture>
 
 ### Live coding in your DAW
