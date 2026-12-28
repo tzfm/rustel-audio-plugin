@@ -79,7 +79,7 @@ jobs:
           $dir = "Rustel.vst3/Contents/x86_64-win"
           New-Item -ItemType Directory -Path $dir -Force
           Copy-Item target/release/rustel_plugin.dll "$dir/Rustel.vst3"
-          Compress-Archive -Path Rustel.vst3,LICENSE,README.md,licenses -DestinationPath $env:ARCHIVE
+          Compress-Archive -Path Rustel.vst3,LICENSE,README.md,docs,licenses -DestinationPath $env:ARCHIVE
 
       - name: Build Linux VST3
         if: runner.os == 'Linux'
@@ -88,7 +88,7 @@ jobs:
           export RUSTFLAGS="--remap-path-prefix=$HOME=deps --remap-path-prefix=$PWD=."
           cargo build --locked --release
           install -D target/release/librustel_plugin.so Rustel.vst3/Contents/x86_64-linux/Rustel.so
-          zip -qr "$ARCHIVE" Rustel.vst3 LICENSE README.md licenses
+          zip -qr "$ARCHIVE" Rustel.vst3 LICENSE README.md docs licenses
 
       - name: Build universal macOS VST3
         if: runner.os == 'macOS'
@@ -110,7 +110,7 @@ jobs:
           plutil -insert CFBundleVersion -string "$BUNDLE_VERSION" "$plist"
           codesign --force --sign - Rustel.vst3
           codesign --verify --strict Rustel.vst3
-          zip -qr "$ARCHIVE" Rustel.vst3 LICENSE README.md licenses
+          zip -qr "$ARCHIVE" Rustel.vst3 LICENSE README.md docs licenses
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

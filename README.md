@@ -1,12 +1,34 @@
-# rustel VST3
+<div align="center">
 
-Copy the entire `Rustel.vst3` folder to your DAW’s VST3 directory. Load it as an instrument. To update, quit your DAW, replace the folder and rescan plugins.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+  <img src="docs/assets/logo-light.svg" alt="rustel" width="296">
+</picture>
 
-Settings → Routing shows the active outputs and MIDI channels. General settings apply to all instances.
+### Live coding in your DAW
 
-Select a pattern’s language below the editor. Each slot saves its own language and last playable code. Choose SuperCollider for a full score or use an inline `scd` block in Strudel. Both run in the plugin.
+A VST3 instrument for Strudel, Tidal, Mondo, mini-notation and SuperCollider.
+
+[Download](https://github.com/tzfm/rustel-audio-plugin/releases) ·
+[Outputs](#stereo-outputs) · [Inputs](#live-input) · [MIDI](#midi) ·
+[Automation](#automation-and-rendering) · [Hydra](#hydra) · [Build](#build)
+
+<img src="docs/assets/rustel.gif" width="812" alt="rustel follows the DAW at 144 BPM as the pattern changes from Shiver to Red Shift. Notes light up above the orbit meters.">
+
+</div>
+
+## Start playing
+
+1. Quit your DAW. Extract the ZIP for Windows x64, Linux x64 or universal macOS.
+2. Copy the entire `Rustel.vst3` folder to your VST3 directory. Replace the old folder when updating.
+3. Rescan plugins, load rustel as an instrument and start the DAW transport.
+
+Choose a language below the editor. Each pattern saves its language and last playable code.
+SuperCollider runs inside rustel, as a score or an inline `scd` block in Strudel.
 
 ## Stereo outputs
+
+Open Settings → Routing to see which orbits and MIDI channels the current pattern uses.
 
 | Output | DAW channels |
 | --- | --- |
@@ -16,7 +38,7 @@ Select a pattern’s language below the editor. Each slot saves its own language
 | Orbit 2 | 7/8 |
 | Orbits 3–15 | 9/10 through 33/34 |
 
-In REAPER, disable the rustel track’s Master send when mixing separate orbits. Otherwise the mix doubles the routed orbits. Set MIDI to None on audio sends.
+In REAPER, disable the rustel track’s Master send when mixing separate orbits to avoid doubling the signal. Set MIDI to None on audio sends.
 
 Buses are internal. Route a bus return to an orbit to give it a DAW output.
 
@@ -69,4 +91,11 @@ Closing Hydra keeps it hidden for that instance. Reopen it in Settings → Hydra
 
 ## Build
 
-Run `sh prepare.sh` once from Git Bash or a Unix shell. This checks out the pinned rustel revision and applies the host API patch for native synths. Then run `cargo build --locked --release`.
+Use Git Bash on Windows or a Unix shell. The first command checks out the pinned engine and applies the host API patch.
+
+```sh
+sh prepare.sh
+cargo build --locked --release
+```
+
+[Release guide](https://github.com/tzfm/rustel-audio-plugin/blob/main/RELEASE.md) · [License](LICENSE)
