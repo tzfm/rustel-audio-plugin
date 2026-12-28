@@ -9,7 +9,7 @@ Set the package version in `Cargo.toml` without the leading `v`. Update
 `Cargo.lock` and merge both changes into `main`.
 
 ```sh
-tag=v0.0.1-alpha
+tag=v0.0.1
 git fetch origin --tags
 git show --format=fuller origin/main
 git tag --list "$tag"
@@ -39,4 +39,5 @@ Run `gh release view "$tag"` and check for `SHA256SUMS` and these archives.
 - `Rustel-linux-x64.zip`
 - `Rustel-macos-universal.zip`
 
-Each ZIP contains the `Rustel.vst3` bundle, README, license and dependency notices.
+Check that each ZIP opens directly to `Rustel.vst3` and `LICENSE.txt`.
+Windows uses a single plugin file. Linux and macOS use bundles.

@@ -5,7 +5,7 @@ mod permissions;
 use std::ops::Range;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -42,6 +42,11 @@ pub(super) struct Note {
     pub voice: usize,
 }
 
+pub(super) struct Instrument {
+    pub orbit: Option<usize>,
+    pub synth: Option<Box<dyn OrbitInsert>>,
+}
+
 pub(super) struct Window {
     pub revision: u64,
     pub source: Arc<str>,
@@ -52,7 +57,8 @@ pub(super) struct Window {
     pub routes: Arc<Routes>,
     pub voices: Vec<OnsetEvent<CompactKabelControls>>,
     pub rooms: Vec<(usize, Option<Box<OrbitReverb>>)>,
-    pub instruments: Vec<Option<Box<dyn OrbitInsert>>>,
+    pub instruments: Vec<Instrument>,
+    orchestra: Option<rustel_runtime::CsoundWindow>,
 }
 
 pub(super) struct Update {
@@ -63,18 +69,18 @@ pub(super) struct Update {
 
 struct Link {
     ready: [ArrayQueue<Update>; SLOTS],
-    retired: ArrayQueue<Update>,
+    retired: ArrayQueue<(Update, Option<Window>)>,
     stop: AtomicBool,
-    primed: AtomicBool,
+    requested: AtomicU64,
+    completed: AtomicU64,
+    failed: AtomicBool,
 }
 
 impl Link {
     fn send(&self, mut update: Update) {
         // A suspended host need not drain edits. Keep only the latest version of each slot.
         let queue = &self.ready[update.slot];
-        if let Some(older) = queue.pop()
-            && update.window.is_some()
-        {
+        if let Some(older) = queue.pop() {
             for (id, pcm) in older.samples {
                 if !update.samples.iter().any(|(new, _)| *new == id) {
                     update.samples.push((id, pcm));
@@ -100,7 +106,9 @@ impl Worker {
             ready: std::array::from_fn(|_| ArrayQueue::new(1)),
             retired: ArrayQueue::new(SLOTS),
             stop: AtomicBool::new(false),
-            primed: AtomicBool::new(false),
+            requested: AtomicU64::new(0),
+            completed: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
         });
         let sender = Arc::clone(&link);
         let handle = thread::Builder::new()
@@ -114,12 +122,25 @@ impl Worker {
         })
     }
 
-    pub fn primed(&self) -> bool {
-        self.link.primed.load(Ordering::Acquire)
-            || self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+    pub fn request(&self) -> u64 {
+        let id = self.link.requested.fetch_add(1, Ordering::Release) + 1;
+        if let Some(handle) = &self.handle {
+            handle.thread().unpark();
+        }
+        id
     }
 
-    pub fn receive(&self, mut apply: impl FnMut(&mut Update)) {
+    pub fn completed(&self, id: u64) -> Result<bool, &'static str> {
+        if self.link.failed.load(Ordering::Acquire)
+            || self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+        {
+            return Err("Could not prepare the sample library");
+        }
+        Ok(self.link.completed.load(Ordering::Acquire) == id
+            && self.link.ready.iter().all(ArrayQueue::is_empty))
+    }
+
+    pub fn receive(&self, mut apply: impl FnMut(&mut Update) -> Option<Window>) {
         // Only the worker frees replaced notes, samples and impulse responses.
         for queue in &self.link.ready {
             if self.link.retired.is_full() {
@@ -128,9 +149,9 @@ impl Worker {
             let Some(mut update) = queue.pop() else {
                 continue;
             };
-            apply(&mut update);
+            let parked = apply(&mut update);
             assert!(
-                self.link.retired.push(update).is_ok(),
+                self.link.retired.push((update, parked)).is_ok(),
                 "sole return producer"
             );
         }
@@ -150,6 +171,7 @@ impl Drop for Worker {
 #[derive(Default)]
 struct Draft {
     checked: Option<Score>,
+    retired_orchestra: Option<rustel_runtime::CsoundWindow>,
     pending: Option<(Score, Instant)>,
     coverage: Range<i64>,
     loading: bool,
@@ -158,20 +180,12 @@ struct Draft {
 
 impl Draft {
     fn request(&mut self, pattern: &Pattern, refresh: bool, restored: bool) -> Option<Score> {
-        if self.checked.is_none()
-            && pattern.source.is_empty()
-            && pattern.language == Language::Strudel
-            && !restored
-        {
-            self.checked = Some(Score::edited(pattern));
-            return None;
-        }
         if let Some(checked) = &self.checked
             && checked.matches(pattern)
             && !restored
         {
             self.pending = None;
-            return (refresh && !checked.text.is_empty()).then(|| checked.clone());
+            return refresh.then(|| checked.clone());
         }
         if restored
             || self.checked.is_none()
@@ -199,11 +213,12 @@ fn run(rate: u32, controls: &Controls, monitor: &Monitor, link: &Link) {
         match Compiler::new(rate, &options.library) {
             Ok(mut compiler) => {
                 monitor.report.lock().expect("report").failure = None;
+                link.failed.store(false, Ordering::Release);
                 compiler.serve(&options.library, controls, monitor, link);
             }
             Err(message) => {
                 monitor.report.lock().expect("report").failure = Some(message);
-                link.primed.store(true, Ordering::Release);
+                link.failed.store(true, Ordering::Release);
                 while !link.stop.load(Ordering::Acquire)
                     && settings::current().library == options.library
                 {
@@ -214,6 +229,7 @@ fn run(rate: u32, controls: &Controls, monitor: &Monitor, link: &Link) {
         if !link.stop.load(Ordering::Acquire) {
             // A new library can reuse the old sample IDs.
             for slot in 0..SLOTS {
+                link.ready[slot].pop();
                 link.send(Update {
                     slot,
                     window: None,
@@ -229,45 +245,30 @@ fn run(rate: u32, controls: &Controls, monitor: &Monitor, link: &Link) {
 struct Compiler {
     rate: u32,
     session: Session,
-    local: Option<SampleLibrary>,
     has_scripts: bool,
 }
 
 impl Compiler {
     fn new(rate: u32, library: &Library) -> Result<Self, String> {
         let (config, has_scripts) = library.config(rate)?;
-        let mut local = None;
-        if !library.banks
-            && let Some(folder) = &config.set_folder
-        {
-            let samples = SampleLibrary::load_default_sources_async(Some(&[]))?;
-            samples.set_render_rate(rate);
-            samples.adopt_set_folder(folder)?;
-            local = Some(samples);
-        }
         let mut session = Session::with_config(config).map_err(|e| e.to_string())?;
         session.set_pattern_tempo(false);
-        if library.banks {
-            session
-                .enable_default_samples()
-                .map_err(|e| e.to_string())?;
-        }
+        library.enable_samples(&mut session)?;
         Ok(Self {
             rate,
             session,
-            local,
             has_scripts,
         })
     }
 
     fn library(&self) -> Option<&SampleLibrary> {
-        self.session
-            .sample_library()
-            .map(AsRef::as_ref)
-            .or(self.local.as_ref())
+        self.session.sample_library().map(AsRef::as_ref)
     }
 
     fn serve(&mut self, options: &Library, controls: &Controls, monitor: &Monitor, link: &Link) {
+        let _cache = monitor
+            .cache
+            .connect(self.session.sample_library(), options);
         let mut drafts: [Draft; SLOTS] = std::array::from_fn(|_| Draft::default());
         let mut audition = audition::Audition::default();
         let mut scenes = crate::visuals::Scenes::default();
@@ -276,7 +277,10 @@ impl Compiler {
         let mut loaded = controls.bank.revision.load(Ordering::Acquire);
         let mut epoch = None;
         loop {
-            while link.retired.pop().is_some() {}
+            while let Some((update, _)) = link.retired.pop() {
+                // A realtime Csound worker can still have scores from the last window queued.
+                drafts[update.slot].retired_orchestra = update.window.and_then(|w| w.orchestra);
+            }
             if link.stop.load(Ordering::Acquire) || &settings::current().library != options {
                 return;
             }
@@ -302,9 +306,10 @@ impl Compiler {
                     pending = None;
                 }
             }
+            let request = link.requested.load(Ordering::Acquire);
             let position = monitor.position().floor() as i64;
             let bpm = monitor.tempo();
-            let now = (bpm * 10.).round() as u32;
+            let now = bpm.to_bits();
             let settled = self.library().map(SampleLibrary::settled_epoch);
             let refresh_all = previous != Some(now);
             let samples_changed = settled != epoch;
@@ -317,6 +322,7 @@ impl Compiler {
             let revision = controls.bank.revision.load(Ordering::Acquire);
             let restored = loaded != revision;
             let active = controls.slot();
+            let mut covered = true;
             for index in 0..SLOTS {
                 if link.stop.load(Ordering::Acquire) {
                     return;
@@ -353,6 +359,9 @@ impl Compiler {
                     ..Feedback::default()
                 };
                 let result = self.prepare(&source, start..end, cps, &mut feedback, &link.stop);
+                if result.is_err() && feedback.requests.is_empty() && self.manifests_pending() {
+                    feedback.loading = true;
+                }
                 draft.loading = feedback.loading;
                 draft.failed = result.is_err();
                 let window = match result {
@@ -399,6 +408,7 @@ impl Compiler {
                     window.revision = revision;
                     let limit = window.span.end as i64;
                     if limit <= position {
+                        covered = false;
                         draft.coverage = 0..0;
                     } else {
                         draft.coverage = start..(position + ((limit - position) / 2).max(1));
@@ -423,9 +433,8 @@ impl Compiler {
             }
             loaded = revision;
             scenes.tick(active, monitor);
-            if !drafts.iter().any(|d| d.loading) {
-                controls.bank.prepared.store(revision, Ordering::Release);
-                link.primed.store(true, Ordering::Release);
+            if covered && !drafts.iter().any(|d| d.loading) {
+                link.completed.store(request, Ordering::Release);
             }
             thread::park_timeout(if monitor.running.load(Ordering::Relaxed) {
                 Duration::from_millis(5)
@@ -433,6 +442,11 @@ impl Compiler {
                 POLL
             });
         }
+    }
+
+    fn manifests_pending(&self) -> bool {
+        self.library()
+            .is_some_and(|library| library.manifests_pending() != 0)
     }
 
     fn lookup(&self, name: Option<&str>) -> &dyn SampleLookup {
@@ -464,6 +478,7 @@ impl Compiler {
             voices: Vec::new(),
             rooms: Vec::new(),
             instruments: Vec::new(),
+            orchestra: None,
         };
         if source.trim().is_empty() {
             return Ok(window);
@@ -497,11 +512,7 @@ impl Compiler {
             &mut feedback.requests,
         );
         if let Err(error) = evaluated {
-            if let rustel_engine::RuntimeError::UntrustedImport { origin } = &error {
-                feedback
-                    .requests
-                    .push(crate::settings::Permission::Script(origin.clone()));
-            }
+            permissions::refused_import(&error, &mut feedback.requests);
             return Err(error.to_string());
         }
         if let Some(issue) = self
@@ -518,6 +529,7 @@ impl Compiler {
         let span_start = span.start;
         let routes = Arc::get_mut(&mut window.routes).expect("unpublished routes");
         let mut pitched = false;
+        let mut csound_slots = [None; rustel_engine::audio::MAX_ORBITS];
         for cycle in span {
             if stop.load(Ordering::Relaxed) {
                 return Err("Stopped".into());
@@ -564,8 +576,31 @@ impl Compiler {
                     continue;
                 }
                 let name = value.get("s").and_then(|sound| sound.as_str());
+                if name == Some("bd")
+                    && self.manifests_pending()
+                    && self.library().is_some_and(|library| !library.knows("bd"))
+                {
+                    feedback.loading = true;
+                    continue;
+                }
                 let samples = self.lookup(name);
-                let lookup = (!synths.is_empty()).then(|| self.session.instrument_lookup(samples));
+                let csound = if value.get("csound").is_some() || value.get("csoundm").is_some() {
+                    if !self.session.config().score_import_access.csound_allowed() {
+                        feedback.range = ranges().next();
+                        feedback
+                            .requests
+                            .push(crate::settings::Permission::builtins());
+                        return Err("Permission needed".into());
+                    }
+                    if window.orchestra.is_none() {
+                        window.orchestra = Some(self.session.csound_window()?);
+                    }
+                    window.orchestra.as_ref()
+                } else {
+                    None
+                };
+                let lookup = (csound.is_some() || !synths.is_empty())
+                    .then(|| self.session.instrument_lookup(samples, csound));
                 let event = match voice::resolve_voice_with_samples_detailed(
                     &value,
                     window.notes.len() as u64,
@@ -587,23 +622,34 @@ impl Compiler {
                     }
                 };
                 let mut voice = event.into_prepared();
+                let orbit = usize::from(voice.controls.orbit);
                 if let Some(insert) = voice.controls.instrument {
                     // Session keys grow across edits. Reuse a fixed pool of backend chains.
                     let copies = &mut window.instruments;
-                    let slot = copies
-                        .iter()
-                        .flatten()
-                        .position(|s| s.key() == insert.key)
-                        .unwrap_or(copies.len());
+                    let slot = if csound.is_some() {
+                        csound_slots[orbit]
+                    } else {
+                        copies
+                            .iter()
+                            .position(|i| i.synth.as_ref().is_some_and(|s| s.key() == insert.key))
+                    }
+                    .unwrap_or(copies.len());
                     if slot == copies.len() {
                         if slot == MAX_INSERT_BUSES {
                             return Err("Too many instruments in one pattern".into());
                         }
-                        let synth = self
-                            .session
-                            .supercollider_insert(insert.key)
-                            .ok_or("Could not prepare instrument")?;
-                        copies.push(Some(synth));
+                        let synth = if let Some(program) = csound {
+                            csound_slots[orbit] = Some(slot);
+                            program.instance(self.rate)?
+                        } else {
+                            self.session
+                                .supercollider_insert(insert.key)
+                                .ok_or("Could not prepare instrument")?
+                        };
+                        copies.push(Instrument {
+                            orbit: csound.map(|_| orbit),
+                            synth: Some(synth),
+                        });
                     }
                     voice.controls.insert_chain = Some(voice::sc_chain_id(slot as u32));
                 }
@@ -624,7 +670,6 @@ impl Compiler {
                     cycle: at,
                     voice: index,
                 });
-                let orbit = usize::from(voice.controls.orbit);
                 match voice.synth {
                     Some(rustel_engine::audio::SynthSource::Bus { bus }) => {
                         routes.orbits[orbit].get_or_insert_with(|| format!("Bus {bus}"));
@@ -639,6 +684,9 @@ impl Compiler {
                         }
                         routes.orbits[orbit]
                             .get_or_insert_with(|| crate::input_name(usize::from(channel)));
+                    }
+                    _ if csound.is_some() => {
+                        routes.orbits[orbit].get_or_insert_with(|| "Csound".into());
                     }
                     _ if voice
                         .controls

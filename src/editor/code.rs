@@ -1,17 +1,20 @@
+pub(super) mod font;
+
 use std::ops::Range;
 
 use egui::{
     Align2, Color32, Event, EventFilter, FontId, Frame, Key, Margin, Modifiers, ScrollArea, Shape,
     Stroke, TextBuffer, TextEdit, Ui, pos2,
-    text::{CharIndex, LayoutJob, TextFormat},
+    text::{ByteIndex, CCursor, CCursorRange, CharIndex, LayoutJob, TextFormat},
     vec2,
 };
 
-use super::{Language, Palette};
+use super::{Language, Palette, Tool, child};
 use crate::pattern::Highlight;
 use crate::settings::{Events, Settings};
 
 pub(super) struct Decor<'a> {
+    pub tool: Option<Tool>,
     pub language: Language,
     pub events: &'a [Highlight],
     pub cycle: f64,
@@ -21,7 +24,6 @@ pub(super) struct Decor<'a> {
 }
 
 struct Mark {
-    bytes: Range<usize>,
     columns: Range<usize>,
     strength: f32,
 }
@@ -35,11 +37,14 @@ impl Decor<'_> {
         for event in self.events {
             let age = (self.cycle - event.time.start) / self.cps;
             let tail = (self.cycle - event.time.end) / self.cps;
-            if age < 0. || tail >= 0.1 {
+            if age < 0. || tail >= 0.14 {
                 continue;
             }
             let strength = match self.settings.events {
-                Events::Fade => (age / 0.04).min(1.).min(1. - tail / 0.1) as f32,
+                Events::Fade => {
+                    let t = (age / 0.03).min(1.).min(1. - tail / 0.14) as f32;
+                    t * t * (3. - 2. * t)
+                }
                 Events::Solid if tail < 0. => 1.,
                 _ => continue,
             };
@@ -49,15 +54,14 @@ impl Decor<'_> {
                 };
                 let start = source[..bytes.start].chars().count();
                 marks.push(Mark {
-                    bytes: bytes.clone(),
                     columns: start..start + text.chars().count(),
                     strength,
                 });
             }
         }
-        marks.sort_unstable_by_key(|m| (m.bytes.start, m.bytes.end));
+        marks.sort_unstable_by_key(|m| (m.columns.start, m.columns.end));
         marks.dedup_by(|a, b| {
-            if a.bytes != b.bytes {
+            if a.columns != b.columns {
                 return false;
             }
             b.strength = b.strength.max(a.strength);
@@ -102,10 +106,12 @@ impl Code {
         palette: Palette,
         decor: &Decor<'_>,
     ) -> bool {
-        let active = decor.marks(source.as_str());
         let vim = decor.settings.vim;
-        let size = egui::TextStyle::Body.resolve(ui.style()).size + 2.;
-        let id = ui.make_persistent_id(("source", slot));
+        let font = font::resolve(ui, &decor.settings.code_font, decor.settings.theme);
+        let size = font.size;
+        let gutter = FontId::new((size * 0.8).clamp(10., 14.), font.family.clone());
+        let id = source_id(slot);
+        let editable = source.is_mutable();
         if vim && ui.memory(|m| m.has_focus(id)) {
             ui.input_mut(|input| {
                 let mut paste = false;
@@ -116,30 +122,46 @@ impl Code {
         } else {
             self.mode = Mode::Normal;
         }
+        if !editable && ui.memory(|m| m.has_focus(id)) {
+            ui.input_mut(|i| {
+                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+                i.consume_key(Modifiers::COMMAND, Key::Z);
+                i.consume_key(Modifiers::COMMAND, Key::Y);
+            });
+        }
+        let edited = editable && decor.tool.is_some_and(|tool| apply(tool, ui, id, source));
+        let active = if edited {
+            Vec::new()
+        } else {
+            decor.marks(source.as_str())
+        };
 
         let bounds = ui.available_rect_before_wrap();
         ui.painter().rect_filled(bounds, 0, palette.bg);
         ui.painter()
             .vline(bounds.left() + 38.0, bounds.y_range(), (1.0, palette.edge));
-        let painter = ui.painter_at(bounds);
+        let text = bounds.with_min_x(bounds.left() + 39.);
+        let painter = ui.painter_at(text);
         let background = painter.add(Shape::Noop);
+        let scroll_x = decor.settings.no_wrap;
         let mut layout = |ui: &Ui, buf: &dyn TextBuffer, width: f32| {
-            let job = highlight(buf.as_str(), width, palette, &active, decor, size);
+            let width = if scroll_x { f32::INFINITY } else { width };
+            let job = highlight(buf.as_str(), width, palette, decor, &font);
             ui.fonts_mut(|fonts| fonts.layout_job(job))
         };
-        let output = ScrollArea::vertical()
+        let output = ScrollArea::new([scroll_x, true])
             .id_salt(("scroll", slot))
             .auto_shrink(false)
-            .show(ui, |ui| {
+            .show(&mut child(ui, text), |ui| {
                 TextEdit::multiline(source)
                     .id(id)
-                    .font(FontId::monospace(size))
+                    .font(font.clone())
                     .frame(Frame::NONE.inner_margin(Margin {
-                        left: 52,
+                        left: 13,
                         ..Margin::same(12)
                     }))
                     .align(Align2::LEFT_TOP)
-                    .desired_width(f32::INFINITY)
+                    .desired_width(text.width())
                     .min_size(vec2(0.0, bounds.height()))
                     .cursor_at_end(false)
                     .event_filter(EventFilter {
@@ -152,7 +174,7 @@ impl Code {
                     .show(ui)
             })
             .inner;
-        if std::mem::take(&mut self.focus_requested) {
+        if std::mem::take(&mut self.focus_requested) || decor.tool.is_some() {
             output.response.request_focus();
         }
         let cursor = output
@@ -173,11 +195,11 @@ impl Code {
                 } else {
                     palette.muted
                 };
-                painter.text(
+                ui.painter().text(
                     pos2(bounds.left() + 28.0, y),
                     Align2::RIGHT_CENTER,
                     number,
-                    FontId::monospace(12.0),
+                    gutter.clone(),
                     color,
                 );
             }
@@ -199,9 +221,9 @@ impl Code {
                     let span = rect
                         .with_min_x(rect.left() + row.x_offset(CharIndex(left)))
                         .with_max_x(rect.left() + row.x_offset(CharIndex(right)))
-                        .expand2(vec2(0.75, 0.));
-                    let fill = palette.bg.lerp_to_gamma(palette.yellow, mark.strength);
-                    shapes.push(Shape::rect_filled(span, 2, fill));
+                        .with_min_y(rect.bottom() - (size / 13.).round());
+                    let color = palette.bg.lerp_to_gamma(palette.accent, mark.strength);
+                    shapes.push(Shape::rect_filled(span, 1, color));
                 }
             }
             column += row.char_count_including_newline().0;
@@ -209,7 +231,7 @@ impl Code {
             number += usize::from(start);
         }
         painter.set(background, Shape::Vec(shapes));
-        output.response.changed()
+        edited || output.response.changed()
     }
 
     fn vim_key(&mut self, event: &mut Event, paste: &mut bool) -> bool {
@@ -306,24 +328,86 @@ impl Code {
     }
 }
 
-fn highlight(
-    text: &str,
-    width: f32,
-    p: Palette,
-    active: &[Mark],
-    decor: &Decor<'_>,
-    size: f32,
-) -> LayoutJob {
+fn source_id(slot: usize) -> egui::Id {
+    egui::Id::unique(("source", slot))
+}
+
+pub(super) fn checkpoint(ui: &Ui, slot: usize, source: &str) {
+    let id = source_id(slot);
+    let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    let cursor = state.cursor.char_range().unwrap_or_default();
+    let mut history = state.undoer();
+    history.add_undo(&(cursor, source.to_owned()));
+    state.set_undoer(history);
+    state.store(ui.ctx(), id);
+}
+
+fn apply(tool: Tool, ui: &Ui, id: egui::Id, source: &mut dyn TextBuffer) -> bool {
+    if tool == Tool::Wrap {
+        return false;
+    }
+    let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    let cursor = state.cursor.char_range().unwrap_or_default();
+    let current = (cursor, source.as_str().to_owned());
+    let mut history = state.undoer();
+    let next = if tool == Tool::Format {
+        let Some(updated) = format(source, cursor) else {
+            return false;
+        };
+        history.add_undo(&current);
+        updated
+    } else {
+        let step = if tool == Tool::Undo {
+            history.undo(&current)
+        } else {
+            history.redo(&current)
+        };
+        let Some((selection, text)) = step else {
+            return false;
+        };
+        source.replace_with(text);
+        *selection
+    };
+    state.cursor.set_char_range(Some(next));
+    state.set_undoer(history);
+    state.store(ui.ctx(), id);
+    true
+}
+
+fn format(source: &mut dyn TextBuffer, cursor: CCursorRange) -> Option<CCursorRange> {
+    let selection = cursor.as_sorted_char_range();
+    let range = if selection.is_empty() {
+        0..source.as_str().len()
+    } else {
+        source.byte_index_from_char_index(selection.start).0
+            ..source.byte_index_from_char_index(selection.end).0
+    };
+    let edit =
+        rustel_runtime::format_selection(source.as_str(), range, &Default::default()).ok()??;
+    if source.as_str().get(edit.range.clone()) == Some(&edit.replacement) {
+        return None;
+    }
+    let start = source.char_index_from_byte_index(ByteIndex(edit.range.start));
+    let end = source.char_index_from_byte_index(ByteIndex(edit.range.end));
+    source.delete_char_range(start..end);
+    let inserted = source.insert_text(&edit.replacement, start);
+    if selection.is_empty() {
+        Some(cursor)
+    } else {
+        Some(CCursorRange::two(
+            CCursor::new(start),
+            CCursor::new(CharIndex(start.0 + inserted)),
+        ))
+    }
+}
+
+fn highlight(text: &str, width: f32, p: Palette, decor: &Decor<'_>, font: &FontId) -> LayoutJob {
     let mut job = LayoutJob {
         text: String::with_capacity(text.len()),
         keep_trailing_whitespace: true,
         ..Default::default()
     };
     job.wrap.max_width = width;
-    let mut active = active
-        .iter()
-        .filter(|mark| text.get(mark.bytes.clone()).is_some())
-        .peekable();
     let error = decor.error.map(|span| {
         let from = text.floor_char_boundary(span.start.min(text.len().saturating_sub(1)));
         from..text.ceil_char_boundary(span.end.max(from + 1).min(text.len()))
@@ -333,19 +417,13 @@ fn highlight(
         let (length, color) = token(&text[from..], p, decor.language);
         let end = from + length;
         loop {
-            while active.next_if(|mark| mark.bytes.end <= from).is_some() {}
             let mut to = end;
             let mut format = TextFormat {
-                font_id: FontId::monospace(size),
-                line_height: Some(size + 8.),
+                font_id: font.clone(),
+                line_height: Some(font.size + 8.),
                 color,
                 ..Default::default()
             };
-            if let Some(mark) = active.peek()
-                && split_at_mark(Some(&mark.bytes), from, &mut to)
-            {
-                format.color = if mark.strength >= 0.5 { p.bg } else { p.fg };
-            }
             if split_at_mark(error.as_ref(), from, &mut to) {
                 format.underline = Stroke::new(1.5, p.red);
             }

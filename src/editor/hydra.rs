@@ -1,3 +1,5 @@
+mod dock;
+pub(super) use dock::MIN_WIDTH;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -15,28 +17,46 @@ use egui::{
 use nice_plug::editor::dpi::LogicalSize;
 use nice_plug_egui::{self as gui, baseview::Window};
 
-use crate::pattern::{Controls, Monitor};
+use crate::pattern::{Controls, Hydra, Monitor};
+use crate::visuals::Visuals;
 
 #[cfg(not(target_os = "linux"))]
 type Handle = fragile::Sticky<Window>;
 
 #[derive(Default)]
-pub(super) struct Popup {
+pub(super) struct Display {
+    rack: dock::Rack,
+    dock: Canvas,
     handle: Option<Handle>,
     pub error: Option<String>,
 }
 
-impl Popup {
+impl Display {
+    pub fn clear_texture(&mut self) {
+        self.dock.texture = None;
+    }
+
     pub fn sync(&mut self, track: &str, controls: &Arc<Controls>, monitor: &Arc<Monitor>) {
-        if !controls.hydra_open.load(Ordering::Relaxed) {
+        let mode = controls.hydra();
+        let floating = mode == Hydra::Floating;
+        let docked = mode == Hydra::Docked && self.rack.is_open();
+        if floating {
+            monitor.visuals.show(640, 360);
+        } else if !docked {
+            monitor.visuals.hide();
+        }
+        if !docked {
+            self.clear_texture();
+        }
+        if !floating {
             self.handle = None;
             return;
         }
-        if self.handle.is_none() || !monitor.visuals.visible.load(Ordering::Acquire) {
+        if self.handle.is_none() {
             let view = View {
                 controls: Arc::clone(controls),
                 monitor: Arc::clone(monitor),
-                texture: None,
+                canvas: Canvas::default(),
                 pinned: None,
                 resize_width: None,
             };
@@ -47,7 +67,7 @@ impl Popup {
                 }
                 Err(message) => {
                     self.error = Some(message);
-                    controls.hydra_open.store(false, Ordering::Relaxed);
+                    controls.set_hydra(Hydra::Docked);
                 }
             }
         }
@@ -123,7 +143,6 @@ fn create(title: String, view: View) -> Result<Window, String> {
         .with_size(LogicalSize::new(f64::from(width), f64::from(height)))
         .with_min_size(Some(LogicalSize::new(224., 126.)))
         .with_resizable(true);
-    view.monitor.visuals.visible.store(true, Ordering::Release);
     let window = gui::EguiWindow::create(settings, view).map_err(|e| e.to_string())?;
     window.show().map_err(|e| e.to_string())?;
     Ok(window)
@@ -132,7 +151,7 @@ fn create(title: String, view: View) -> Result<Window, String> {
 struct View {
     controls: Arc<Controls>,
     monitor: Arc<Monitor>,
-    texture: Option<TextureHandle>,
+    canvas: Canvas,
     pinned: Option<bool>,
     resize_width: Option<f32>,
 }
@@ -159,13 +178,24 @@ impl gui::App for View {
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut gui::Frame) {
-        if !self.controls.hydra_open.load(Ordering::Relaxed) {
+        if self.controls.hydra() != Hydra::Floating {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
             return;
         }
         let pinned = self.configure(frame);
-        let visuals = &self.monitor.visuals;
-        let bounds = ui.max_rect();
+        self.canvas.draw(ui, ui.max_rect(), &self.monitor.visuals);
+        self.overlay(ui, frame, pinned);
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
+}
+
+#[derive(Default)]
+struct Canvas {
+    texture: Option<TextureHandle>,
+}
+
+impl Canvas {
+    fn draw(&mut self, ui: &Ui, bounds: Rect, visuals: &Visuals) {
         ui.painter().rect_filled(bounds, 0, Color32::BLACK);
         if let Some((w, h, rgba)) = visuals.take_frame() {
             let image = ColorImage::from_rgba_unmultiplied([usize::from(w), usize::from(h)], &rgba);
@@ -196,8 +226,6 @@ impl gui::App for View {
                 Color32::WHITE,
             );
         }
-        self.overlay(ui, frame, pinned);
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
 }
 
@@ -288,7 +316,7 @@ impl View {
             }
         };
         let toggle = action(pin, if pinned { "Unpin" } else { "Keep on top" });
-        let dismiss = action(close, "Close Hydra");
+        let dismiss = action(close, "Dock Hydra");
         if toggle.clicked() {
             self.controls.hydra_pinned.store(!pinned, Ordering::Relaxed);
             self.configure(frame);
@@ -347,7 +375,9 @@ impl View {
 
 impl Drop for View {
     fn drop(&mut self) {
-        self.controls.hydra_open.store(false, Ordering::Relaxed);
-        self.monitor.visuals.visible.store(false, Ordering::Release);
+        if self.controls.hydra() == Hydra::Floating {
+            self.controls.set_hydra(Hydra::Docked);
+            self.monitor.visuals.hide();
+        }
     }
 }

@@ -6,7 +6,7 @@ use egui::{
 };
 use rustel_engine::transpiler::{TidalExpr, TidalStmt, parse_tidal};
 
-use super::{Language, Palette};
+use super::{Language, Palette, code};
 use crate::{
     TRACK_CHANNELS,
     catalog::{Bank, Section},
@@ -283,7 +283,7 @@ impl Browser {
         report: &Report,
         monitor: &Monitor,
         language: Language,
-        mut source: Option<&mut String>,
+        mut target: Option<(&mut String, usize)>,
     ) {
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0, p.panel);
@@ -320,7 +320,7 @@ impl Browser {
             }
             scroll.show_rows(ui, 26., rows.len(), |ui, range| {
                 for row in &rows[range] {
-                    self.draw(ui, p, row, monitor, language, source.as_deref_mut());
+                    self.draw(ui, p, row, monitor, language, &mut target);
                 }
             });
         });
@@ -333,13 +333,13 @@ impl Browser {
         row: &Row<'_>,
         monitor: &Monitor,
         language: Language,
-        mut source: Option<&mut String>,
+        target: &mut Option<(&mut String, usize)>,
     ) {
         let (rect, _) =
             ui.allocate_exact_size(vec2(ui.available_width(), 26.), egui::Sense::hover());
         let y = rect.center().y;
         let group = matches!(row.item, Item::Group { .. });
-        let body = if group || source.is_none() {
+        let body = if group || target.is_none() {
             rect
         } else {
             rect.with_max_x(rect.right() - 28.)
@@ -393,7 +393,7 @@ impl Browser {
                 }
                 let pins = pair_name(i);
                 let mut ink = p.muted;
-                if let Some(source) = source.as_deref_mut()
+                if let Some((source, slot)) = target
                     && !matches!(language, Language::Mini | Language::SuperCollider)
                 {
                     let button = ui
@@ -410,6 +410,7 @@ impl Browser {
                         ink = p.accent;
                     }
                     if button.clicked() {
+                        code::checkpoint(ui, *slot, source);
                         insert_pair(source, language, i);
                     }
                 }
@@ -509,13 +510,14 @@ impl Browser {
         if let Some(hint) = hint {
             response.on_hover_text(hint);
         }
-        if !group && let Some(source) = source {
+        if !group && let Some((source, slot)) = target {
             let plus = Rect::from_center_size(pos2(rect.right() - 13., y), vec2(26., 26.));
             let add = ui
                 .place(plus, Button::new("+").frame(false).min_size(plus.size()))
                 .accessible_name(format!("Add {label} to pattern"))
                 .on_hover_text("Add a lane");
             if add.clicked() {
+                code::checkpoint(ui, *slot, source);
                 row.insert(source, language);
             }
         }

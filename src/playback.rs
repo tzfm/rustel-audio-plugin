@@ -21,17 +21,56 @@ use crate::{Rustel, TRACK_CHANNELS};
 mod keyboard;
 use keyboard::Keyboard;
 
+enum Clock {
+    Stopped,
+    Preview(f64),
+    Host { cycle: f64, sample: Option<i64> },
+}
+
+impl Clock {
+    fn host_position(&self, transport: &Transport, synced: bool, cps: f64) -> (f64, bool) {
+        let (next, expected) = match *self {
+            Self::Host { cycle, sample } => (Some(cycle), sample),
+            _ => (None, None),
+        };
+        let timeline = transport.pos_samples.zip(expected);
+        let position = if let Some(beats) = transport.pos_beats.filter(|_| synced) {
+            Some(beats / 4.)
+        } else if timeline.is_some_and(|(sample, next)| sample == next) {
+            next
+        } else {
+            transport.pos_seconds().map(|seconds| seconds * cps)
+        };
+        let start = position
+            .filter(|v| v.is_finite() && v.abs() < 1e10)
+            .or(next)
+            .unwrap_or(0.);
+        // A tempo change can correct the beat position between contiguous audio blocks.
+        let reset = match self {
+            Self::Stopped => false,
+            Self::Preview(_) => true,
+            Self::Host { .. } if !transport.playing => true,
+            Self::Host { cycle, .. } => match timeline {
+                Some((sample, next)) => sample != next,
+                None => (start - cycle).abs() > cps / f64::from(transport.sample_rate) * 1.5,
+            },
+        };
+        (start, reset)
+    }
+}
+
 pub(super) struct Player {
     worker: Worker,
     windows: [Option<Window>; SLOTS],
+    parked: [Option<Window>; SLOTS],
     backend: Box<ScalarBackend>,
     track: Arc<InputRing>,
     preview: Option<Clip>,
     frame: u64,
     revision: u64,
-    next: Option<f64>,
+    clock: Clock,
+    host_bpm: f64,
     last_slot: usize,
-    next_sample: Option<i64>,
     keyboard: Keyboard,
     midi: Output,
 }
@@ -43,12 +82,13 @@ impl Player {
         monitor: Arc<Monitor>,
     ) -> Result<Self, String> {
         let rate = config.sample_rate.round() as u32;
+        monitor.visuals.set_sample_rate(rate);
         monitor.preview.cancel();
         let worker = Worker::start(rate, controls, monitor)?;
         let mut backend = Box::new(ScalarBackend::prepared(rate, 64)?);
         let chains: [_; MAX_INSERT_BUSES] = std::array::from_fn(|i| sc_chain_id(i as u32));
         backend.set_named_insert_chains(1, &chains);
-        backend.forbid_inline_reverb();
+        backend.render_prepared(config.process_mode == ProcessMode::Offline);
         backend.capture_stems();
         let track = Arc::new(InputRing::new());
         track.set_channels(TRACK_CHANNELS);
@@ -60,24 +100,36 @@ impl Player {
             track,
             preview: (config.process_mode != ProcessMode::Offline).then(Clip::default),
             windows: std::array::from_fn(|_| None),
+            parked: std::array::from_fn(|_| None),
             frame: 0,
             revision: 0,
-            next: None,
+            clock: Clock::Stopped,
+            host_bpm: 120.,
             last_slot: 0,
-            next_sample: None,
             keyboard: Keyboard::default(),
             midi: Output::default(),
         };
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !player.worker.primed() && Instant::now() < deadline {
-            player.receive();
-            thread::sleep(Duration::from_millis(1));
-        }
-        player.receive();
+        player.prepare()?;
         Ok(player)
     }
 
-    fn receive(&mut self) {
+    // Called at activation or during an offline bounce, never from live playback.
+    fn prepare(&mut self) -> Result<(), &'static str> {
+        let request = self.worker.request();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            self.receive(None);
+            if self.worker.completed(request)? {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("Timed out preparing samples");
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn receive(&mut self, host: Option<f64>) {
         self.worker.receive(|update| {
             for (id, sample) in &mut update.samples {
                 if let Some(pcm) = sample.take() {
@@ -97,14 +149,11 @@ impl Player {
             }
             if let (Some(previous), Some(incoming)) = (current.as_mut(), update.window.as_mut()) {
                 if Arc::ptr_eq(&previous.source, &incoming.source) {
-                    for (old, new) in previous
-                        .instruments
-                        .iter_mut()
-                        .zip(&mut incoming.instruments)
-                    {
-                        if let (Some(a), Some(b)) = (old.as_ref(), new.as_ref())
-                            && a.key() == b.key()
-                        {
+                    for new in &mut incoming.instruments {
+                        if let Some(old) = previous.instruments.iter_mut().find(|old| {
+                            old.orbit == new.orbit
+                                && matches!((&old.synth, &new.synth), (Some(a), Some(b)) if a.key() == b.key())
+                        }) {
                             mem::swap(old, new);
                         }
                     }
@@ -122,6 +171,22 @@ impl Player {
                 window.swap_resources(&mut self.backend);
             }
             mem::swap(current, &mut update.window);
+            // Keep the DAW's prepared notes when the preview moves the worker back to zero.
+            if let (Some(at), Some(old), Some(new)) = (host, &update.window, current.as_ref())
+                && old.span.contains(&at)
+                && !new.span.contains(&at)
+                && Arc::ptr_eq(&old.source, &new.source)
+            {
+                mem::swap(&mut self.parked[update.slot], &mut update.window);
+            }
+            let parked = &mut self.parked[update.slot];
+            if let (Some(active), Some(saved)) = (current, parked.as_ref())
+                && active.revision == saved.revision
+                && Arc::ptr_eq(&active.source, &saved.source)
+            {
+                return None;
+            }
+            parked.take()
         });
     }
 
@@ -131,8 +196,7 @@ impl Player {
             clip.stop();
         }
         self.frame = 0;
-        self.next = None;
-        self.next_sample = None;
+        self.clock = Clock::Stopped;
         self.keyboard = Keyboard::default();
     }
 
@@ -143,60 +207,62 @@ impl Player {
         context: &mut impl ProcessContext<Rustel>,
         controls: &Controls,
         monitor: &Monitor,
-    ) {
-        self.receive();
+    ) -> Result<(), &'static str> {
         let transport = context.transport();
-        let playing = transport.playing;
+        let bypass = controls.bypass.value();
+        monitor.set_preview_available(
+            self.preview.is_some() && !bypass && !transport.playing && !transport.recording,
+        );
+        let local = monitor.previewing();
+        let playing = transport.playing || local;
         let sample = transport.pos_samples;
         let rate = f64::from(transport.sample_rate);
         let synced = controls.sync.value();
+        if let Some(tempo) = transport.tempo.filter(|v| v.is_finite() && *v > 0.) {
+            self.host_bpm = tempo;
+        }
         let bpm = if synced {
-            transport
-                .tempo
-                .filter(|v| v.is_finite() && *v > 0.)
-                .unwrap_or(120.)
+            self.host_bpm
         } else {
             f64::from(controls.tempo.value().clamp(20., 400.))
         };
         let cps = bpm / 240.;
         let per_frame = cps / rate;
-        let timeline = transport.pos_samples.zip(self.next_sample);
-        let position = if let Some(beats) = transport.pos_beats.filter(|_| synced) {
-            Some(beats / 4.)
-        } else if timeline.is_some_and(|(sample, next)| sample == next) {
-            self.next
-        } else {
-            transport.pos_seconds().map(|seconds| seconds * cps)
+        let (host, reset) = self.clock.host_position(transport, synced, cps);
+        self.receive(Some(host));
+        let (start, reset) = match (&self.clock, local) {
+            (Clock::Preview(cycle), true) => (*cycle, false),
+            (_, true) => (0., true),
+            (_, false) => (host, reset),
         };
-        let start = position
-            .filter(|v| v.is_finite() && v.abs() < 1e10)
-            .or(self.next)
-            .unwrap_or(0.);
         monitor.bpm.store(bpm.to_bits(), Ordering::Relaxed);
         monitor.cycle.store(start.to_bits(), Ordering::Relaxed);
         let slot = controls.slot();
-        // A tempo change can correct the beat position between contiguous audio blocks.
-        let jumped = match timeline {
-            Some((sample, next)) => sample != next,
-            None => self
-                .next
-                .is_some_and(|end| (start - end).abs() > per_frame * 1.5),
-        };
-        let bypass = controls.bypass.value();
         let revision = controls.bank.revision.load(Ordering::Acquire);
         if self.last_slot != slot
             || revision != self.revision
-            || (playing && jumped)
-            || (!playing && self.next.is_some())
+            || reset
             || (bypass && self.frame != 0)
         {
             self.reset();
             self.revision = revision;
-            monitor.stop();
+            monitor.clear_peaks();
         }
-        if self.last_slot != slot {
+        let restore = !local
+            && self.parked[slot].as_ref().is_some_and(|parked| {
+                parked.revision == revision
+                    && parked.span.contains(&start)
+                    && self.windows[slot].as_ref().is_some_and(|current| {
+                        !current.span.contains(&start)
+                            && Arc::ptr_eq(&current.source, &parked.source)
+                    })
+            });
+        if self.last_slot != slot || restore {
             if let Some(window) = &mut self.windows[self.last_slot] {
                 window.swap_resources(&mut self.backend);
+            }
+            if restore {
+                mem::swap(&mut self.windows[slot], &mut self.parked[slot]);
             }
             if let Some(window) = &mut self.windows[slot] {
                 window.swap_resources(&mut self.backend);
@@ -205,15 +271,6 @@ impl Player {
         }
         monitor.running.store(playing && !bypass, Ordering::Relaxed);
         let frames = buffer.samples();
-        let window = self.windows[slot]
-            .as_ref()
-            .filter(|w| w.revision == revision);
-        let messages = window
-            .filter(|w| w.span.contains(&start))
-            .map_or(&[][..], |w| w.messages.as_slice());
-        if self.next.is_none() || messages.is_empty() {
-            self.midi.flush(context);
-        }
         let mut input = context.next_event();
         if let Some(clip) = &mut self.preview {
             if bypass {
@@ -228,26 +285,60 @@ impl Player {
         if bypass || idle {
             aux.outputs.iter_mut().for_each(silence);
         }
-        if playing && !bypass {
-            self.midi
-                .render(context, messages, start, per_frame, frames);
-        }
-        let instrument = window.and_then(|w| {
-            let orbit = w.routes.input(controls.keys.value())?;
-            w.voices.get(w.routes.keys[orbit]?)
-        });
         let mut peaks = [0_f32; 2];
         let mut inputs = [0_f32; TRACK_CHANNELS];
         let mut stereo = [0_f32; 256];
         let mut gains = [0_f32; 128];
-        let ring = (!idle && !bypass).then_some(self.track.as_ref());
-        for offset in (0..frames).step_by(128) {
-            let count = (frames - offset).min(128);
+        let mut offset = 0;
+        let mut end = 0;
+        while offset < frames {
+            let cycle = start + offset as f64 * per_frame;
+            if offset == end {
+                end = frames;
+                if playing && !bypass && self.preview.is_none() {
+                    let at = cycle + per_frame * 1e-6;
+                    let covers = |w: &&Window| {
+                        w.revision == revision && w.span.contains(&at) && w.cps == cps
+                    };
+                    if self.windows[slot].as_ref().filter(covers).is_none() {
+                        monitor.cycle.store(at.to_bits(), Ordering::Relaxed);
+                        self.prepare()?;
+                    }
+                    let window = self.windows[slot]
+                        .as_ref()
+                        .filter(covers)
+                        .ok_or("Pattern is unavailable for offline rendering")?;
+                    let boundary = ((window.span.end - start) / per_frame - 1e-6).ceil() as usize;
+                    end = frames.min(boundary.max(offset + 1));
+                }
+                let messages = self.windows[slot]
+                    .as_ref()
+                    .filter(|w| {
+                        w.revision == revision && w.span.contains(&(cycle + per_frame * 1e-6))
+                    })
+                    .map_or(&[][..], |w| w.messages.as_slice());
+                if offset == 0 && (matches!(self.clock, Clock::Stopped) || messages.is_empty()) {
+                    self.midi.flush(context);
+                }
+                if playing && !bypass {
+                    self.midi
+                        .render(context, messages, cycle, per_frame, offset..end);
+                }
+            }
+            let count = (end - offset).min(128);
+            let ring = (!idle && !bypass).then_some(self.track.as_ref());
             feed_track(ring, buffer, aux.inputs, offset, count, &mut inputs);
             if silent {
+                offset += count;
                 continue;
             }
-            let cycle = start + offset as f64 * per_frame;
+            let window = self.windows[slot]
+                .as_ref()
+                .filter(|w| w.revision == revision);
+            let instrument = window.and_then(|w| {
+                let orbit = w.routes.input(controls.keys.value())?;
+                w.voices.get(w.routes.keys[orbit]?)
+            });
             if playing && let Some(window) = window {
                 window.schedule(&mut self.backend, self.frame, cycle, count, cps, rate);
             }
@@ -270,7 +361,11 @@ impl Player {
             if idle {
                 block.fill(0.);
             } else {
+                let missing = self.backend.missing_sample_events();
                 self.backend.process_block(block, count);
+                if self.preview.is_none() && self.backend.missing_sample_events() != missing {
+                    return Err("Sample unavailable during offline rendering");
+                }
                 self.frame += count as u64;
             }
             if let Some(clip) = &mut self.preview {
@@ -289,6 +384,7 @@ impl Player {
                     write_pair(output, offset, stems.orbit(orbit, count), gains, None);
                 }
             }
+            offset += count;
             for (meter, peak) in monitor.orbits.iter().zip(self.backend.take_orbit_peaks()) {
                 if peak > 0. {
                     meter.fetch_max((peak * peak_gain).to_bits(), Ordering::Relaxed);
@@ -298,7 +394,7 @@ impl Player {
         monitor.input_peaks(revision, &inputs);
         if silent {
             silence(buffer);
-            return;
+            return Ok(());
         }
         if playing
             && self.preview.is_some()
@@ -309,10 +405,22 @@ impl Player {
         for (meter, peak) in monitor.peaks.iter().zip(peaks) {
             meter.fetch_max(peak.to_bits(), Ordering::Relaxed);
         }
-        self.next = playing.then_some(start + frames as f64 * per_frame);
-        self.next_sample = sample
-            .filter(|_| playing)
-            .and_then(|pos| pos.checked_add(frames as i64));
+        let next = start + frames as f64 * per_frame;
+        self.clock = if local {
+            let waiting = start == 0.
+                && self.windows[slot]
+                    .as_ref()
+                    .is_none_or(|w| !w.span.contains(&start));
+            Clock::Preview(if waiting { 0. } else { next })
+        } else if playing {
+            Clock::Host {
+                cycle: next,
+                sample: sample.and_then(|pos| pos.checked_add(frames as i64)),
+            }
+        } else {
+            Clock::Stopped
+        };
+        Ok(())
     }
 }
 
@@ -380,7 +488,7 @@ impl Window {
     fn swap_resources(&mut self, backend: &mut ScalarBackend) {
         for (index, instrument) in self.instruments.iter_mut().enumerate() {
             let slot = InsertSlot::instrument(sc_chain_id(index as u32));
-            *instrument = match instrument.take() {
+            instrument.synth = match instrument.synth.take() {
                 Some(synth) => backend.install_insert(slot, synth),
                 None => backend.take_insert(slot),
             };

@@ -13,18 +13,33 @@ A VST3 instrument for Strudel, Tidal, Mondo, mini-notation and SuperCollider.
 [Outputs](#stereo-outputs) · [Inputs](#live-input) · [MIDI](#midi) ·
 [Automation](#automation-and-rendering) · [Hydra](#hydra) · [Build](#build)
 
-<img src="docs/assets/rustel.gif" width="812" alt="rustel follows the DAW at 144 BPM as the pattern changes from Shiver to Red Shift. Notes light up above the orbit meters.">
+<img src="docs/assets/rustel.gif" width="877" alt="rustel highlights the notes playing at 150 BPM as two orbit meters pulse and a red Hydra pattern moves beside the code.">
 
 </div>
 
 ## Start playing
 
 1. Quit your DAW. Extract the ZIP for Windows x64, Linux x64 or universal macOS.
-2. Copy the entire `Rustel.vst3` folder to your VST3 directory. Replace the old folder when updating.
+2. Replace any previous `Rustel.vst3` in your VST3 directory with the extracted plugin. Keep Linux and macOS bundles intact.
 3. Rescan plugins, load rustel as an instrument and start the DAW transport.
 
 Choose a language below the editor. Each pattern saves its language and last playable code.
 SuperCollider runs inside rustel, as a score or an inline `scd` block in Strudel.
+
+With the DAW stopped, click Play beside Cycle or press Ctrl+Enter (Cmd+Enter on macOS). Preview starts at cycle zero and uses the selected tempo. Click the orange square or press the shortcut again to stop. DAW playback takes over automatically. Keep the audio engine on while stopped.
+
+The logo shows the left spectrum above the waveform and the right below. Bass is on the left.
+
+Format applies to selected Strudel statements or the whole pattern. Settings → General sets the theme and code size. Pick Theme default to follow each theme’s font. Edit while playing applies valid changes after a short pause in typing.
+
+## Samples and permissions
+
+Click the waveform to preview sounds and add them to your pattern. The gear opens Settings for all instances.
+
+- Samples starts with the default packs. Add a URL or folder. Used remote samples are cached automatically. Cache downloads a pack. Cache all downloads every enabled remote pack.
+- Imports keeps separate permissions for scripts and `.orc` files. Click Review on a blocked pattern to approve or reject its requests. Click a saved address to edit it or × to remove it.
+
+Approve only trusted Csound code. It can read files and run programs. Approval stays on this computer. Changed orchestra text needs approval again. Install double-precision Csound 6.18 or a later 6.x version to use it.
 
 ## Stereo outputs
 
@@ -81,17 +96,19 @@ note("~ f1 ~ f1").midichan(2).midi("ReaSynth")
 
 One cycle spans four quarter notes. Automate Pattern to switch among 16 slots without resetting the cycle. Select an empty slot at the end to keep new notes out of the render tail.
 
-Wait for samples to load before freezing. Previews use only the mix. Avoid previewing during export.
+Offline renders wait for the pattern and its samples. If rustel cannot prepare the pattern, it reports a render error to the host. Sample previews use only the mix. Pattern previews use the regular audio and MIDI routes.
 
 ## Hydra
 
-Drag the picture to move it, even before playback. Drag the bottom-right corner to resize. Move the pointer over the picture to pin it above other windows or close it.
+Click the tab beside Settings to open or collapse Hydra. The icon moves when a pattern uses Hydra during playback.
 
-Closing Hydra keeps it hidden for that instance. Reopen it in Settings → Hydra. The DAW must keep the plugin loaded.
+Hover over the picture to pop it out. Drag the picture to move it or drag its bottom right corner to resize. Pin it to keep it on top. Close the window to dock it again.
+
+If the host keeps the editor at a fixed size, use Settings → Hydra → Pop out.
 
 ## Build
 
-Use Git Bash on Windows or a Unix shell. The first command checks out the pinned engine and applies the host API patch.
+Use Git Bash on Windows or a Unix shell. The first command fetches the pinned engine and VST3 wrapper and applies their patches.
 
 ```sh
 sh prepare.sh

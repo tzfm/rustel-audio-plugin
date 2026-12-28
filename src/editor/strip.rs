@@ -87,7 +87,7 @@ pub(super) fn show(
     let synced = params.sync.value();
     let sync_button = button(
         ui,
-        Rect::from_center_size(pos2(x + 29., y), vec2(58., 27.)),
+        Rect::from_center_size(pos2(x + 29., y), vec2(58., 30.)),
         if synced { "HOST" } else { "SYNC" },
         synced,
         p,
@@ -103,7 +103,7 @@ pub(super) fn show(
         set(setter, &params.sync, !synced);
     }
     let mut tempo = params.tempo.value();
-    let tempo_rect = Rect::from_center_size(pos2(x + 102., y), vec2(72., 28.));
+    let tempo_rect = Rect::from_center_size(pos2(x + 102., y), vec2(72., 30.));
     if synced {
         ui.painter().text(
             tempo_rect.center(),
@@ -141,23 +141,24 @@ pub(super) fn show(
         FontId::monospace(11.),
         if synced { p.accent } else { p.muted },
     );
-    for xx in [x + 185., right - 237.] {
-        ui.painter().vline(xx, y - 22.0..=y + 22., (1., p.edge));
+    for xx in [x + 185., right - 254.] {
+        ui.painter().vline(xx, y - 15.0..=y + 15., (1., p.edge));
     }
-    let start = x + 205.;
-    let end = right - 257.;
+    preview(ui, pos2(x + 218., y), monitor, p);
+    let start = x + 248.;
+    let end = right - 274.;
     let cycle = monitor.position();
     let running = monitor.running.load(Ordering::Relaxed);
     let painter = ui.painter();
     painter.text(
-        pos2(start, y - 11.),
+        pos2(start, y - 8.),
         Align2::LEFT_CENTER,
         "CYCLE",
         FontId::monospace(11.),
         p.muted,
     );
     painter.text(
-        pos2(end, y - 11.),
+        pos2(end, y - 8.),
         Align2::RIGHT_CENTER,
         format!("{cycle:.2}"),
         FontId::monospace(14.),
@@ -174,18 +175,18 @@ pub(super) fn show(
             p.edge
         };
         painter.rect_filled(
-            Rect::from_min_size(pos2(xx, y + 6.), vec2(step - 2., 9.)),
+            Rect::from_min_size(pos2(xx, y + 5.), vec2(step - 2., 9.)),
             1,
             color,
         );
     }
 
-    output(ui, pos2(right - 189., y - 8.), &params.gain, setter, p);
+    output(ui, pos2(right - 220., y), &params.gain, setter, p);
     let width = 132.;
     for (i, level) in levels.iter_mut().enumerate() {
         let peak = f32::from_bits(monitor.peaks[i].swap(0, Ordering::Relaxed));
         *level = peak.max(*level * 0.85);
-        let yy = y - 12. + i as f32 * 10.;
+        let yy = y - 14. + i as f32 * 9.;
         let bar = Rect::from_min_size(pos2(right - width, yy), vec2(width, 6.));
         let painter = ui.painter();
         painter.rect_filled(bar, 1, p.bg);
@@ -199,13 +200,101 @@ pub(super) fn show(
     }
     for (offset, label) in [(0., "-48"), (0.44, "-24"), (0.89, "0")] {
         ui.painter().text(
-            pos2(right - width + offset * width, y + 15.),
+            pos2(right - width + offset * width, y + 10.),
             Align2::LEFT_CENTER,
             label,
             FontId::monospace(10.),
             p.muted,
         );
     }
+}
+
+const PREVIEW: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::Enter);
+
+pub(super) fn shortcut(ui: &Ui, monitor: &Monitor) {
+    if !monitor.can_preview() {
+        return;
+    }
+    let pressed = ui.input_mut(|input| {
+        let mut pressed = false;
+        input.events.retain(|event| {
+            if let egui::Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                repeat,
+                ..
+            } = event
+                && *key == PREVIEW.logical_key
+                && modifiers.matches_exact(PREVIEW.modifiers)
+            {
+                pressed |= !repeat;
+                return false;
+            }
+            true
+        });
+        pressed
+    });
+    if pressed {
+        monitor.toggle_preview();
+    }
+}
+
+fn preview(ui: &mut Ui, center: egui::Pos2, monitor: &Monitor, p: Palette) {
+    let available = monitor.can_preview();
+    let playing = monitor.previewing();
+    let name = if playing {
+        "Stop preview"
+    } else {
+        "Preview pattern"
+    };
+    let rect = Rect::from_center_size(center, Vec2::splat(32.));
+    let mut area = super::child(ui, rect);
+    if !available {
+        area.disable();
+    }
+    let response = area
+        .place(
+            rect,
+            egui::Button::new("").frame(false).min_size(rect.size()),
+        )
+        .accessible_name(name);
+    let active = response.hovered() || response.has_focus();
+    let color = if playing && !ui.visuals().dark_mode {
+        Color32::from_rgb(0xbd, 0x4d, 0x0a)
+    } else if playing {
+        Color32::from_rgb(0xff, 0x93, 0x51)
+    } else if available {
+        p.accent
+    } else {
+        p.edge
+    };
+    let painter = ui.painter();
+    painter.circle_filled(center, 15., p.bg);
+    painter.circle_stroke(center, 15., (1., if active { color } else { p.edge }));
+    if playing {
+        painter.rect_filled(Rect::from_center_size(center, Vec2::splat(10.)), 1, color);
+    } else {
+        painter.add(Shape::convex_polygon(
+            vec![
+                center + vec2(-3.5, -6.),
+                center + vec2(6.5, 0.),
+                center + vec2(-3.5, 6.),
+            ],
+            color,
+            Stroke::NONE,
+        ));
+    }
+
+    if response.clicked() {
+        monitor.toggle_preview();
+    }
+    response
+        .on_hover_ui(|ui| {
+            ui.label(format!("{name}  {}", ui.ctx().format_shortcut(&PREVIEW)));
+        })
+        .on_disabled_hover_text("Preview is available when the DAW is stopped");
 }
 
 fn output(
@@ -216,7 +305,7 @@ fn output(
     p: Palette,
 ) {
     let response = ui.interact(
-        Rect::from_center_size(center, Vec2::splat(46.)),
+        Rect::from_center_size(center, Vec2::splat(40.)),
         ui.scope_id().with("output"),
         Sense::click_and_drag(),
     );
@@ -260,16 +349,16 @@ fn output(
     let point = |t: f32| Vec2::angled(std::f32::consts::PI * (0.75 + 1.5 * t));
     let arc = |from: f32, to: f32, color: Color32| {
         let points = (0..=36)
-            .map(|i| center + point(from + (to - from) * i as f32 / 36.) * 19.)
+            .map(|i| center + point(from + (to - from) * i as f32 / 36.) * 15.)
             .collect();
-        painter.add(Shape::line(points, Stroke::new(2.5, color)));
+        painter.add(Shape::line(points, Stroke::new(2., color)));
     };
     arc(0., 1., p.edge);
     arc(0., current, p.accent);
-    painter.circle_filled(center, 15., p.bg);
+    painter.circle_filled(center, 12., p.bg);
     painter.circle_stroke(
         center,
-        15.,
+        12.,
         (
             1.,
             if response.hovered() || response.has_focus() {
@@ -280,12 +369,12 @@ fn output(
         ),
     );
     painter.line_segment(
-        [center + point(current) * 6., center + point(current) * 13.],
+        [center + point(current) * 4., center + point(current) * 10.],
         (2., p.fg),
     );
     painter.text(
-        center + vec2(0., 26.),
-        Align2::CENTER_CENTER,
+        center + vec2(24., 0.),
+        Align2::LEFT_CENTER,
         format!("{:.1} dB", param.value()),
         FontId::monospace(11.),
         p.fg,

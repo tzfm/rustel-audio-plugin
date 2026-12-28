@@ -8,7 +8,7 @@ mod preview;
 mod settings;
 mod visuals;
 
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
 
 use nice_plug::prelude::*;
 use nice_plug_egui::EguiEditor;
@@ -92,6 +92,7 @@ impl Plugin for Rustel {
         config: &BufferConfig,
         _: &mut impl ActivateContext<Self>,
     ) -> bool {
+        self.monitor.stop();
         self.player = None;
         match Player::start(
             config,
@@ -99,7 +100,6 @@ impl Plugin for Rustel {
             Arc::clone(&self.monitor),
         ) {
             Ok(player) => {
-                self.controls.bank.active.store(true, Ordering::Release);
                 self.player = Some(player);
                 true
             }
@@ -127,12 +127,13 @@ impl Plugin for Rustel {
         let Some(player) = &mut self.player else {
             return ProcessStatus::Error("Rustel is inactive");
         };
-        player.render(buffer, aux, context, &self.controls, &self.monitor);
-        ProcessStatus::KeepAlive
+        match player.render(buffer, aux, context, &self.controls, &self.monitor) {
+            Ok(()) => ProcessStatus::KeepAlive,
+            Err(message) => ProcessStatus::Error(message),
+        }
     }
 
     fn deactivate(&mut self) {
-        self.controls.bank.active.store(false, Ordering::Release);
         self.player = None;
         self.monitor.stop();
     }

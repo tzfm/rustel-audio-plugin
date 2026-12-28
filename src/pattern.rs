@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 
 use nice_plug::{params::persist::PersistentField, prelude::*};
@@ -68,9 +68,7 @@ type Slots = [Pattern; SLOTS];
 #[derive(Default)]
 pub(super) struct Bank {
     slots: Mutex<Slots>,
-    pub active: AtomicBool,
     pub revision: AtomicU64,
-    pub prepared: AtomicU64,
 }
 
 impl Bank {
@@ -82,21 +80,19 @@ impl Bank {
 impl PersistentField<'_, Slots> for Bank {
     fn set(&self, slots: Slots) {
         *self.slots() = slots;
-        let revision = self.revision.fetch_add(1, Ordering::Release) + 1;
-        // Offline hosts can start bouncing immediately after restoring an active instance.
-        if self.active.load(Ordering::Acquire) {
-            let start = std::time::Instant::now();
-            while self.prepared.load(Ordering::Acquire) < revision
-                && start.elapsed() < std::time::Duration::from_secs(1)
-            {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        }
+        self.revision.fetch_add(1, Ordering::Release);
     }
 
     fn map<F: Fn(&Slots) -> R, R>(&self, f: F) -> R {
         f(&self.slots())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hydra {
+    Collapsed,
+    Docked,
+    Floating,
 }
 
 #[derive(Params)]
@@ -115,8 +111,8 @@ pub(crate) struct Controls {
     pub keys: IntParam,
     #[persist = "patterns"]
     pub bank: Bank,
-    #[persist = "hydra-open"]
-    pub hydra_open: AtomicBool,
+    #[persist = "hydra-view"]
+    hydra_view: AtomicU8,
     #[persist = "hydra-pinned"]
     pub hydra_pinned: AtomicBool,
     #[persist = "hydra-size"]
@@ -139,7 +135,7 @@ $: s("bd ~ bd ~").gain(0.65)"#;
             ..Pattern::default()
         };
         Self {
-            hydra_open: AtomicBool::new(true),
+            hydra_view: AtomicU8::new(Hydra::Collapsed as u8),
             hydra_pinned: AtomicBool::new(false),
             hydra_size: AtomicU64::new((640 << 32) | 360),
             pattern: IntParam::new(
@@ -192,6 +188,18 @@ pub(super) fn input_name(value: i32) -> String {
 }
 
 impl Controls {
+    pub fn hydra(&self) -> Hydra {
+        match self.hydra_view.load(Ordering::Relaxed) {
+            n if n == Hydra::Docked as u8 => Hydra::Docked,
+            n if n == Hydra::Floating as u8 => Hydra::Floating,
+            _ => Hydra::Collapsed,
+        }
+    }
+
+    pub fn set_hydra(&self, view: Hydra) {
+        self.hydra_view.store(view as u8, Ordering::Relaxed);
+    }
+
     pub fn slot(&self) -> usize {
         self.pattern.value().clamp(1, SLOTS as i32) as usize - 1
     }
@@ -239,13 +247,19 @@ pub(crate) struct Report {
     pub preview_error: Option<(u64, String)>,
 }
 
+const UNAVAILABLE: u8 = 0;
+const READY: u8 = 1;
+const PREVIEWING: u8 = 2;
+
 #[derive(Default)]
 pub(crate) struct Monitor {
+    pub cache: crate::settings::samples::Cache,
     pub visuals: crate::visuals::Visuals,
     pub preview: crate::preview::Preview,
     pub last_key: AtomicU32,
     pub report: Mutex<Report>,
     pub running: AtomicBool,
+    pattern_preview: AtomicU8,
     pub cycle: AtomicU64,
     pub bpm: AtomicU64,
     pub peaks: [AtomicU32; 2],
@@ -256,8 +270,54 @@ pub(crate) struct Monitor {
 }
 
 impl Monitor {
+    pub fn can_preview(&self) -> bool {
+        self.pattern_preview.load(Ordering::Relaxed) != UNAVAILABLE
+    }
+
+    pub fn previewing(&self) -> bool {
+        self.pattern_preview.load(Ordering::Relaxed) == PREVIEWING
+    }
+
+    pub fn toggle_preview(&self) {
+        let current = self.pattern_preview.load(Ordering::Relaxed);
+        let next = match current {
+            READY => PREVIEWING,
+            PREVIEWING => READY,
+            _ => return,
+        };
+        let _ = self.pattern_preview.compare_exchange(
+            current,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn cancel_preview(&self) {
+        let _ = self.pattern_preview.compare_exchange(
+            PREVIEWING,
+            READY,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn set_preview_available(&self, available: bool) {
+        if available != self.can_preview() {
+            self.pattern_preview.store(
+                if available { READY } else { UNAVAILABLE },
+                Ordering::Relaxed,
+            );
+        }
+    }
+
     pub fn stop(&self) {
+        self.set_preview_available(false);
         self.running.store(false, Ordering::Relaxed);
+        self.clear_peaks();
+    }
+
+    pub fn clear_peaks(&self) {
         for peak in self
             .peaks
             .iter()

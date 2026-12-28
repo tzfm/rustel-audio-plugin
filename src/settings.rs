@@ -1,11 +1,17 @@
+pub(crate) mod samples;
+
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, RwLock},
 };
 
 use rustel_engine::SessionConfig;
-use rustel_runtime::{config_dir, replace_file_bytes};
+use rustel_runtime::{
+    ScoreImportAccess, SourceRule, config_dir, import_origin, replace_file_bytes,
+    samples::SampleLibrary,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,6 +20,10 @@ pub(crate) enum Theme {
     Dark,
     Light,
     Dusk,
+    Pine,
+    Ember,
+    Iris,
+    Parchment,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,61 +38,222 @@ pub(crate) enum Events {
 #[serde(default)]
 pub(crate) struct Settings {
     pub theme: Theme,
+    pub code_font: CodeFont,
     pub vim: bool,
+    pub no_wrap: bool,
     pub live_edit: bool,
     pub events: Events,
     pub library: Library,
+    #[serde(skip)]
+    pub rejected: Vec<Permission>,
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct CodeFont {
+    pub family: Option<String>,
+    pub size: u8,
+}
+
+impl Default for CodeFont {
+    fn default() -> Self {
+        Self {
+            family: None,
+            size: 15,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Library {
-    pub banks: bool,
+    #[serde(alias = "banks", deserialize_with = "sample_packs")]
+    pub packs: Vec<String>,
+    pub imports: Vec<samples::Source>,
     pub folder: String,
     pub sources: String,
     pub scripts: String,
     pub origins: String,
+    pub orchestra_folder: String,
+    pub orchestras: String,
+    pub approved_csound: BTreeMap<String, String>,
+}
+
+fn shipped_packs() -> Vec<String> {
+    SampleLibrary::default_sources()
+        .iter()
+        .map(|source| source.name.clone())
+        .collect()
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        Self {
+            packs: shipped_packs(),
+            imports: Vec::new(),
+            folder: String::new(),
+            sources: String::new(),
+            scripts: String::new(),
+            origins: String::new(),
+            orchestra_folder: String::new(),
+            orchestras: String::new(),
+            approved_csound: BTreeMap::new(),
+        }
+    }
+}
+
+fn sample_packs<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Packs {
+        All(bool),
+        Names(Vec<String>),
+    }
+    Ok(match Packs::deserialize(deserializer)? {
+        Packs::All(true) => shipped_packs(),
+        Packs::All(false) => Vec::new(),
+        Packs::Names(names) => names,
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Permission {
+    Pack(String),
     Script(String),
     Samples(String),
+    Orchestra(String),
+    OrchestraFolder,
+    Csound { digest: String, name: String },
     ScriptFolder,
     SampleFolder,
 }
 
 impl Permission {
+    pub fn builtins() -> Self {
+        Self::Csound {
+            digest: "builtins".into(),
+            name: "Csound · built-in instruments".into(),
+        }
+    }
+
     pub fn target(&self) -> &str {
         match self {
-            Self::Script(origin) | Self::Samples(origin) => origin,
+            Self::Pack(name) | Self::Script(name) | Self::Samples(name) | Self::Orchestra(name) => {
+                name
+            }
+            Self::OrchestraFolder => "Local .orc folder",
+            Self::Csound { name, .. } => name,
             Self::ScriptFolder => "Folder for ./ imports",
             Self::SampleFolder => "Local sample folder",
         }
     }
 
     pub fn is_folder(&self) -> bool {
-        matches!(self, Self::ScriptFolder | Self::SampleFolder)
+        matches!(
+            self,
+            Self::ScriptFolder | Self::SampleFolder | Self::OrchestraFolder
+        )
     }
 
-    pub fn change(&self, library: &mut Library, allow: bool) {
+    pub fn list(&self) -> List {
+        match self {
+            Self::Pack(_) | Self::Samples(_) | Self::SampleFolder => List::Samples,
+            Self::Script(_) | Self::ScriptFolder => List::Imports,
+            Self::Orchestra(_) | Self::OrchestraFolder | Self::Csound { .. } => List::Orchestras,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum List {
+    Samples,
+    Imports,
+    Orchestras,
+}
+
+impl List {
+    pub fn folder(self, library: &Library) -> (Permission, &str) {
+        match self {
+            Self::Samples => (Permission::SampleFolder, &library.folder),
+            Self::Imports => (Permission::ScriptFolder, &library.scripts),
+            Self::Orchestras => (Permission::OrchestraFolder, &library.orchestra_folder),
+        }
+    }
+
+    pub fn addresses(self, library: &Library) -> impl Iterator<Item = Permission> + '_ {
+        let (saved, entry): (&str, fn(String) -> Permission) = match self {
+            Self::Samples => (&library.sources, Permission::Samples),
+            Self::Imports => (&library.origins, Permission::Script),
+            Self::Orchestras => (&library.orchestras, Permission::Orchestra),
+        };
+        saved.split_whitespace().map(move |s| entry(s.to_owned()))
+    }
+
+    pub fn address(self, text: &str) -> Result<Permission, String> {
+        let text = text.trim();
+        if text.is_empty() || text.chars().any(char::is_whitespace) {
+            return Err("Enter one address".into());
+        }
+        if self == Self::Samples {
+            return SourceRule::parse(text).map(|rule| Permission::Samples(rule.to_string()));
+        }
+        let origin = if text.contains("://") {
+            import_origin(text)?
+        } else {
+            import_origin(&format!("https://{text}"))?
+        };
+        Ok(if self == Self::Orchestras {
+            Permission::Orchestra(origin)
+        } else {
+            Permission::Script(origin)
+        })
+    }
+}
+impl Permission {
+    pub fn change(&self, settings: &mut Settings, allow: bool) {
+        let library = &mut settings.library;
+        let picked = if allow && self.is_folder() {
+            let Some(folder) = rfd::FileDialog::new()
+                .set_title(self.target())
+                .pick_folder()
+            else {
+                return;
+            };
+            folder.display().to_string()
+        } else {
+            String::new()
+        };
+        if allow {
+            settings.rejected.retain(|r| r != self);
+        }
         let (list, source) = match self {
+            Self::Pack(name) => {
+                library.packs.retain(|pack| pack != name);
+                if allow {
+                    library.packs.push(name.clone());
+                }
+                return;
+            }
             Self::Script(origin) => (&mut library.origins, origin),
             Self::Samples(rule) => (&mut library.sources, rule),
-            Self::ScriptFolder | Self::SampleFolder => {
-                let path = if *self == Self::ScriptFolder {
-                    &mut library.scripts
+            Self::Orchestra(origin) => (&mut library.orchestras, origin),
+            Self::Csound { digest, name } => {
+                if allow {
+                    library.approved_csound.insert(digest.clone(), name.clone());
                 } else {
-                    &mut library.folder
-                };
-                if !allow {
-                    path.clear();
-                } else if let Some(folder) = rfd::FileDialog::new()
-                    .set_title(self.target())
-                    .pick_folder()
-                {
-                    *path = folder.display().to_string();
+                    library.approved_csound.remove(digest);
                 }
+                return;
+            }
+            Self::ScriptFolder | Self::SampleFolder | Self::OrchestraFolder => {
+                let path = match self {
+                    Self::ScriptFolder => &mut library.scripts,
+                    Self::OrchestraFolder => &mut library.orchestra_folder,
+                    _ => &mut library.folder,
+                };
+                *path = picked;
                 return;
             }
         };
@@ -100,6 +271,19 @@ impl Library {
         for origin in self.origins.split_whitespace() {
             config.score_import_access.permit_origin(origin)?;
         }
+        config
+            .score_import_access
+            .set_csound(!self.approved_csound.is_empty());
+        let mut orchestra = ScoreImportAccess::denied();
+        orchestra.restrict_orchestras(self.approved_csound.keys().cloned().collect());
+        for origin in self.orchestras.split_whitespace() {
+            orchestra.permit_origin(origin)?;
+        }
+        let root = Path::new(self.orchestra_folder.trim());
+        if root.is_dir() {
+            orchestra.permit_local_root(root)?;
+        }
+        config.orchestra_import_access = Some(orchestra);
         let scripts = Path::new(self.scripts.trim());
         let has_scripts = scripts.is_dir();
         if has_scripts {

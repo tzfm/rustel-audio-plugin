@@ -14,3 +14,25 @@ test "$(git -C .rustel rev-parse HEAD)" = "$rev"
 if ! git -C .rustel apply --reverse --check ../host-api.patch 2>/dev/null; then
     git -C .rustel apply ../host-api.patch
 fi
+
+crate=nice-plug-0.4.2
+checksum=3f47be74bed3e8aa17bb055d4ff89af1fb016aa0d2756cd9b6c029a3743676a5
+if [ ! -f ".nice-plug/$crate.ready" ]; then
+    mkdir -p .nice-plug
+    (
+        cd .nice-plug
+        curl -fsSL --retry 3 -o "$crate.crate" "https://static.crates.io/crates/nice-plug/$crate.crate"
+        if command -v sha256sum >/dev/null; then
+            set -- sha256sum
+        else
+            set -- shasum -a 256
+        fi
+        printf '%s  %s\n' "$checksum" "$crate.crate" | "$@" -c -
+        tar -xzf "$crate.crate" --strip-components=1
+        rm "$crate.crate"
+        touch "$crate.ready"
+    )
+fi
+if ! git apply --directory=.nice-plug --reverse --check nice-plug.patch 2>/dev/null; then
+    git apply --directory=.nice-plug nice-plug.patch
+fi

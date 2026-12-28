@@ -24,6 +24,44 @@ index d384e55..925c1a8 100644
 +    /// every channel, so a mono input also reaches the whole ring.
      pub fn touched_bytes(&self) -> usize {
          let frames = usize::try_from(self.written()).unwrap_or(usize::MAX);
+diff --git a/crates/audio/src/reverb.rs b/crates/audio/src/reverb.rs
+index f959aab..9055359 100644
+--- a/crates/audio/src/reverb.rs
++++ b/crates/audio/src/reverb.rs
+@@ -2785,4 +2785,9 @@ impl OrbitReverb {
+         }
+         let len = input_left.len();
++        for channel in [&mut self.left, &mut self.right] {
++            if !channel.dirty && channel.direct.is_some() {
++                channel.bridge_underflow();
++            }
++        }
+         // Aligned 128-frame fast path: stereo-packed FFT + direct wet addition
+         // with no intermediate wet FIFO staging.
+diff --git a/crates/audio/src/scalar.rs b/crates/audio/src/scalar.rs
+index 426cbfc..7fd7f51 100644
+--- a/crates/audio/src/scalar.rs
++++ b/crates/audio/src/scalar.rs
+@@ -2050,4 +2050,5 @@ pub struct ScalarBackend {
+     reverb_sends: Vec<[[f32; crate::reverb::REVERB_BLOCK]; 2]>,
+     mode: RenderMode,
++    wait_for_inserts: bool,
+     /// Bitmask of heavy voice pools already populated in [`RenderMode::Offline`].
+     offline_pools_warmed: u8,
+diff --git a/crates/audio/src/scalar/effects.rs b/crates/audio/src/scalar/effects.rs
+index 11cb572..4ac960e 100644
+--- a/crates/audio/src/scalar/effects.rs
++++ b/crates/audio/src/scalar/effects.rs
+@@ -1482,4 +1482,9 @@ impl ScalarBackend {
+     }
+
++    pub fn render_prepared(&mut self, offline: bool) {
++        self.forbid_inline_reverb();
++        self.wait_for_inserts = offline;
++    }
++
+     /// Sets the pre-roll of a render: the file starts `frames` into the
+     /// clock of the backend, a whole number of 128-frame quanta. The onset
 diff --git a/crates/audio/src/scalar/inserts.rs b/crates/audio/src/scalar/inserts.rs
 index 51d7d7e..8b6f428 100644
 --- a/crates/audio/src/scalar/inserts.rs
@@ -65,21 +103,468 @@ index 51d7d7e..8b6f428 100644
 +            .get(index)?
              .as_ref()
              .map(|insert| insert.key())
-diff --git a/crates/runtime/src/session.rs b/crates/runtime/src/session.rs
-index 096da10..63ba054 100644
---- a/crates/runtime/src/session.rs
-+++ b/crates/runtime/src/session.rs
-@@ -1979,4 +1979,27 @@ impl Session {
+diff --git a/crates/audio/src/scalar/render.rs b/crates/audio/src/scalar/render.rs
+index 2fb40cb..81ce3c7 100644
+--- a/crates/audio/src/scalar/render.rs
++++ b/crates/audio/src/scalar/render.rs
+@@ -3346,4 +3346,5 @@ impl ScalarBackend {
+         let live = self.mode == RenderMode::Live;
+         let offline = self.mode == RenderMode::Offline;
++        let wait_for_inserts = offline || self.wait_for_inserts;
+         let missing_reverb_events = &mut self.missing_reverb_events;
+         let voice_ceiling_drops = &mut self.voice_ceiling_drops;
+@@ -5235,5 +5236,5 @@ impl ScalarBackend {
+                         continue;
+                     }
+-                    if offline {
++                    if wait_for_inserts {
+                         insert.flush(sub_len);
+                     }
+@@ -5417,5 +5418,5 @@ impl ScalarBackend {
+                                     sub_len,
+                                     sample_rate,
+-                                    offline,
++                                    wait_for_inserts,
+                                     through_effect.then(|| {
+                                         InstrumentChain::new(
+@@ -7380,5 +7381,5 @@ impl ScalarBackend {
+                                 sub_len,
+                                 sample_rate,
+-                                offline,
++                                wait_for_inserts,
+                                 through_effect.then(|| {
+                                     InstrumentChain::new(
+diff --git a/crates/csound/src/lib.rs b/crates/csound/src/lib.rs
+index dcc53a7..06696a4 100644
+--- a/crates/csound/src/lib.rs
++++ b/crates/csound/src/lib.rs
+@@ -113,4 +113,6 @@ struct Events {
+ }
+
++type Scores = Arc<Mutex<Events>>;
++
+ /// A validated orchestra revision and its prepared score events.
+ #[derive(Clone)]
+@@ -118,5 +120,7 @@ pub struct Program {
+     key: InsertKey,
+     sources: Arc<Vec<String>>,
+-    events: Arc<Mutex<Events>>,
++    events: Scores,
++    windows: Arc<Mutex<BTreeMap<u32, Scores>>>,
++    replay: bool,
+     errors: Arc<Mutex<Vec<String>>>,
+     instances: Arc<AtomicUsize>,
+@@ -129,14 +133,10 @@ impl Program {
+         let sources = Arc::new(sources.to_vec());
+         engine::Engine::new(&sources, 48_000)?;
+-        let preset = NEXT_PROGRAM
+-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+-            .map_err(|_| "Csound orchestra revision limit reached")?;
+         Ok(Self {
+-            key: InsertKey {
+-                plugin: PLUGIN_ID,
+-                preset,
+-            },
++            key: Self::next_key()?,
+             sources,
+-            events: Arc::new(Mutex::new(Events::default())),
++            events: Arc::default(),
++            windows: Arc::default(),
++            replay: false,
+             errors: Arc::new(Mutex::new(Vec::new())),
+             instances: Arc::new(AtomicUsize::new(0)),
+@@ -145,4 +145,34 @@ impl Program {
      }
 
++    fn next_key() -> Result<InsertKey, String> {
++        let preset = NEXT_PROGRAM
++            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
++            .map_err(|_| "Csound orchestra revision limit reached")?;
++        Ok(InsertKey {
++            plugin: PLUGIN_ID,
++            preset,
++        })
++    }
++
++    /// Keep the orchestra running across host windows. The upper half of a
++    /// reusable score ID selects its window, the lower half selects the event.
++    pub fn for_window(mut self) -> Result<Self, String> {
++        let id = Self::next_key()?.preset;
++        self.events = Arc::new(Mutex::new(Events {
++            next: u64::from(id) << 32,
++            ..Events::default()
++        }));
++        self.replay = true;
++        {
++            let mut windows = self
++                .windows
++                .lock()
++                .map_err(|_| "Csound windows unavailable")?;
++            windows.retain(|_, scores| Arc::strong_count(scores) > 1);
++            windows.insert(id, Arc::clone(&self.events));
++        }
++        Ok(self)
++    }
++
+     pub fn key(&self) -> InsertKey {
+         self.key
+@@ -173,5 +203,5 @@ impl Program {
+     }
+
+-    /// Stores a score string outside the audio callback. Each ID plays once.
++    /// Stores a score string outside the audio callback. IDs play once by default.
+     pub fn prepare(&self, event: Event) -> Result<u64, String> {
+         let score = event.score()?;
+@@ -233,4 +263,9 @@ impl Program {
+
+     fn take(&self, id: u64) -> Option<String> {
++        if self.replay {
++            let window = (id >> 32) as u32;
++            let scores = Arc::clone(self.windows.lock().ok()?.get(&window)?);
++            return scores.lock().ok()?.scores.get(&id).cloned();
++        }
+         let mut events = self.events.lock().ok()?;
+         let score = events.scores.remove(&id)?;
+@@ -253,4 +288,6 @@ impl Program {
+             sources: Arc::default(),
+             events: Arc::default(),
++            windows: Arc::default(),
++            replay: false,
+             errors: Arc::default(),
+             instances: Arc::default(),
+diff --git a/crates/runtime/src/csound.rs b/crates/runtime/src/csound.rs
+index 3718751..f7ddb85 100644
+--- a/crates/runtime/src/csound.rs
++++ b/crates/runtime/src/csound.rs
+@@ -360,5 +360,5 @@ impl State {
+         access: &ScoreImportAccess,
+     ) -> Result<Option<Candidate>, RuntimeError> {
+-        if !effects.is_empty() {
++        if !effects.is_empty() && access.orchestra_digests.is_none() {
+             self.require_permission()?;
+         }
+@@ -379,5 +379,5 @@ impl State {
+                         let url = access.approve(&url).map_err(|error| match error {
+                             ImportRefusal::Untrusted { origin } => {
+-                                RuntimeError::UntrustedImport { origin }
++                                RuntimeError::UntrustedOrchestra { origin }
+                             }
+                             ImportRefusal::Invalid(message) => RuntimeError::Message(message),
+@@ -385,4 +385,7 @@ impl State {
+                         crate::score_import::fetch(&url).map_err(RuntimeError::Message)?
+                     } else {
++                        if !access.has_local_root() {
++                            return Err(RuntimeError::OrchestraFolder);
++                        }
+                         access
+                             .local_orchestra(&url)
+@@ -394,8 +397,34 @@ impl State {
+             };
+             if !source.is_empty() && data.sources.last() != Some(&source) {
++                if let Some(trusted) = &access.orchestra_digests {
++                    use sha2::{Digest, Sha256};
++                    let digest = Sha256::digest(source.as_bytes())
++                        .iter()
++                        .map(|b| format!("{b:02x}"))
++                        .collect::<String>();
++                    if !trusted.contains(&digest) {
++                        let name = match effect {
++                            CsoundSource::Code(_) => "Inline orchestra",
++                            CsoundSource::Url(spec) => spec
++                                .split(['?', '#'])
++                                .next()
++                                .unwrap_or_default()
++                                .rsplit(['/', '\\', ':'])
++                                .next()
++                                .unwrap_or("Orchestra"),
++                        };
++                        return Err(RuntimeError::UntrustedCsound {
++                            digest,
++                            name: name.into(),
++                        });
++                    }
++                }
+                 data.sources.retain(|earlier| earlier != &source);
+                 data.sources.push(source);
+             }
+         }
++        if !effects.is_empty() && access.orchestra_digests.is_some() {
++            self.require_permission()?;
++        }
+         data.initialized |= !effects.is_empty();
+         let kept = {
+@@ -664,5 +693,5 @@ impl State {
+     }
+
+-    fn program(&self) -> Result<Program, String> {
++    pub(crate) fn program(&self) -> Result<Program, String> {
+         self.require_permission()
+             .map_err(|error| error.to_string())?;
+@@ -754,4 +783,34 @@ impl State {
+ }
+
++pub(crate) struct WindowLookup<'a> {
++    pub(crate) inner: Lookup<'a>,
++    pub(crate) orchestra: Option<&'a Program>,
++}
++
++impl SampleLookup for WindowLookup<'_> {
++    crate::delegate_sample_lookup_methods!(
++        inner;
++        resolve,
++        time_stretch,
++        note_range,
++        wavetable_name,
++        bus_names,
++        insert,
++        insert_param,
++        insert_speech,
++        supercollider,
++        has_supercollider_synth,
++        supercollider_consumed_controls,
++    );
++
++    fn csound(&self, request: &CsoundRequest<'_>) -> Result<InsertControls, String> {
++        let program = self
++            .orchestra
++            .ok_or("No Csound orchestra for this window")?;
++        let id = program.prepare(score_event(request)?)?;
++        Ok(InsertControls::new(program.key()).with_score(id))
++    }
++}
++
+ pub(crate) struct Lookup<'a> {
+     pub(crate) samples: &'a dyn SampleLookup,
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 6b274ae..268e6cb 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -109,4 +109,5 @@ mod capability_report;
+ mod csound;
+ pub use csound::CsoundSnapshot;
++pub use rustel_csound::Program as CsoundWindow;
+ /// Shared configuration, session, and sample-cache directory rules.
+ pub mod config_dir;
+diff --git a/crates/runtime/src/samples/cache.rs b/crates/runtime/src/samples/cache.rs
+index 43614f9..fb881e8 100644
+--- a/crates/runtime/src/samples/cache.rs
++++ b/crates/runtime/src/samples/cache.rs
+@@ -938,6 +938,12 @@ pub(super) fn fetch_cached_with_budget(
+     budget: &sample_fetch::FetchBudget,
+     publication: &PublicationGate,
++    access: Option<&ScoreFetchAccess>,
+ ) -> Result<Vec<u8>, String> {
+     budget.check()?;
++    if let Some(grant) = access
++        && !grant.allows(&sample_fetch::wire_url(url)?)
++    {
++        return Err(format!("sample URL {url:?} is outside its allowed source"));
++    }
+     // A file on disk is already its own cache, and copying it would mean an
+     // edited sample keeps playing the stale copy.
+@@ -952,5 +958,10 @@ pub(super) fn fetch_cached_with_budget(
+         return Ok(bytes);
+     }
+-    let bytes = sample_fetch::fetch_audio_with_budget(url, budget)?;
++    let bytes = match access {
++        Some(grant) => {
++            fetch_score_source_with_budget(url, grant, FileLimit::of(url).bytes, budget, || {})?
++        }
++        None => sample_fetch::fetch_audio_with_budget(url, budget)?,
++    };
+     budget.check()?;
+     if StagedCacheFile::create(&path, &bytes)
+@@ -976,5 +987,5 @@ pub(super) fn fetch_cached_decoded_with_budget<T>(
+     decode: impl FnOnce(&[u8]) -> Result<T, String>,
+ ) -> Result<T, String> {
+-    let bytes = fetch_cached_with_budget(dir, url, budget, publication)?;
++    let bytes = fetch_cached_with_budget(dir, url, budget, publication, None)?;
+     decode(&bytes).inspect_err(|_| evict_host_cache_entry(dir, url))
+ }
+diff --git a/crates/runtime/src/samples/catalog.rs b/crates/runtime/src/samples/catalog.rs
+index 5093c79..43dd278 100644
+--- a/crates/runtime/src/samples/catalog.rs
++++ b/crates/runtime/src/samples/catalog.rs
+@@ -1415,5 +1415,5 @@ impl SampleLibrary {
+         let mut bytes = 0u64;
+         for url in urls {
+-            if let Some(len) = cache_entry_bytes(&self.shared.host_cache, url) {
++            if let Some(len) = self.cached_bytes_for_url(url) {
+                 held += 1;
+                 bytes = bytes.saturating_add(len);
+@@ -2514,5 +2514,7 @@ impl SampleLibrary {
+         let queued = files
+             .iter()
+-            .filter(|url| ensure_cached_shared(&self.shared, url))
++            .filter(|url| {
++                self.cached_bytes_for_url(url).is_none() && self.shared.jobs.claim_disk(url)
++            })
+             .count();
+         CacheRequest {
+diff --git a/crates/runtime/src/samples/loading.rs b/crates/runtime/src/samples/loading.rs
+index a259ef2..139067c 100644
+--- a/crates/runtime/src/samples/loading.rs
++++ b/crates/runtime/src/samples/loading.rs
+@@ -25,5 +25,5 @@ impl LoadQueue {
+     /// step. Returns false when the line is closed or a disk fetch claims
+     /// the url already.
+-    fn claim_disk(&self, url: &Arc<str>) -> bool {
++    pub(super) fn claim_disk(&self, url: &Arc<str>) -> bool {
+         let mut guard = self.state.lock().expect("sample load queue");
+         let state = &mut *guard;
+@@ -392,4 +392,10 @@ fn run_sample_loader(shared: Weak<Shared>, jobs: Arc<LoadQueue>, dir: PathBuf) {
+             shared.publication.cancellation(),
+         );
++        let score_access = shared
++            .score_sources
++            .read()
++            .expect("score sample sources")
++            .get(&url)
++            .cloned();
+         let LoadKind::Install {
+             id,
+@@ -398,5 +404,11 @@ fn run_sample_loader(shared: Weak<Shared>, jobs: Arc<LoadQueue>, dir: PathBuf) {
+         } = kind
+         else {
+-            let outcome = fetch_cached_with_budget(&dir, &url, &budget, &shared.publication);
++            let outcome = fetch_cached_with_budget(
++                &dir,
++                &url,
++                &budget,
++                &shared.publication,
++                score_access.as_ref(),
++            );
+             if let Err(error) = outcome {
+                 shared
+@@ -411,10 +423,4 @@ fn run_sample_loader(shared: Weak<Shared>, jobs: Arc<LoadQueue>, dir: PathBuf) {
+             continue;
+         };
+-        let score_access = shared
+-            .score_sources
+-            .read()
+-            .expect("score sample sources")
+-            .get(&url)
+-            .cloned();
+         let context_rate = match decode_rate {
+             DecodeRate::Context => Some(shared.render_rate.load(Ordering::Acquire)),
+diff --git a/crates/runtime/src/score_import.rs b/crates/runtime/src/score_import.rs
+index f6076b6..04aef65 100644
+--- a/crates/runtime/src/score_import.rs
++++ b/crates/runtime/src/score_import.rs
+@@ -31,4 +31,5 @@ pub struct ScoreImportAccess {
+     script_root: Option<Arc<crate::sample_server::ServedRoot>>,
+     csound: bool,
++    pub(crate) orchestra_digests: Option<Vec<String>>,
+ }
+
+@@ -71,4 +72,12 @@ impl ScoreImportAccess {
+     }
+
++    pub fn restrict_orchestras(&mut self, digests: Vec<String>) {
++        self.orchestra_digests = Some(digests);
++    }
++
++    pub fn has_local_root(&self) -> bool {
++        self.local_root.is_some()
++    }
++
+     /// Trust the scripts of one exact origin, such as `https://glossing.dev`.
+     ///
+diff --git a/crates/runtime/src/session.rs b/crates/runtime/src/session.rs
+index 096da10..43614c3 100644
+--- a/crates/runtime/src/session.rs
++++ b/crates/runtime/src/session.rs
+@@ -589,4 +589,6 @@ pub struct SessionConfig {
+     /// `import('https://...')`. Empty by default.
+     pub score_import_access: ScoreImportAccess,
++    /// Optional separate origins and folder for loadOrc.
++    pub orchestra_import_access: Option<ScoreImportAccess>,
+     /// Destinations score-chosen `oschost` values may reach. Loopback only
+     /// until the host grants additional IPs.
+@@ -620,4 +622,5 @@ impl Default for SessionConfig {
+             score_sample_access: ScoreSampleAccess::denied(),
+             score_import_access: ScoreImportAccess::denied(),
++            orchestra_import_access: None,
+             #[cfg(feature = "osc")]
+             score_osc_access: ScoreOscAccess::loopback_only(),
+@@ -744,4 +747,12 @@ pub enum RuntimeError {
+         origin: String,
+     },
++    UntrustedOrchestra {
++        origin: String,
++    },
++    OrchestraFolder,
++    UntrustedCsound {
++        digest: String,
++        name: String,
++    },
+     /// The text uses a native orchestra while the host does not permit
+     /// one. Nothing ran.
+@@ -788,4 +799,9 @@ impl std::fmt::Display for RuntimeError {
+                 "{origin} is not trusted for import(). Trust it with --allow-import-origin {origin} or on the Studio Permissions page"
+             ),
++            Self::UntrustedOrchestra { origin } => {
++                write!(f, "{origin} is not trusted for loadOrc()")
++            }
++            Self::OrchestraFolder => write!(f, "Choose a folder for local orchestras"),
++            Self::UntrustedCsound { name, .. } => write!(f, "Approve Csound code for {name}"),
+             Self::CsoundPermission => write!(
+                 f,
+@@ -818,4 +834,7 @@ impl RuntimeError {
+             Self::Unsupported(_) => "unsupported",
+             Self::UntrustedImport { .. } => "untrusted-import",
++            Self::UntrustedOrchestra { .. } => "untrusted-orchestra",
++            Self::OrchestraFolder => "orchestra-folder",
++            Self::UntrustedCsound { .. } => "untrusted-csound",
+             Self::CsoundPermission => "csound-permission",
+             Self::Interrupted(_) => "interrupted",
+@@ -1790,4 +1809,11 @@ impl Session {
+     }
+
++    fn orchestra_access(&self) -> &ScoreImportAccess {
++        self.config
++            .orchestra_import_access
++            .as_ref()
++            .unwrap_or(&self.config.score_import_access)
++    }
++
+     /// Stage the orchestras of an evaluation. A score that asks for none,
+     /// on a session that made no orchestra state, makes none: the answer
+@@ -1800,6 +1826,5 @@ impl Session {
+             return Ok(None);
+         }
+-        self.csound()
+-            .stage(effects, &self.config.score_import_access)
++        self.csound().stage(effects, self.orchestra_access())
+     }
+
+@@ -1817,5 +1842,5 @@ impl Session {
+         }
+         self.csound()
+-            .stage_from_snapshot(accepted, effects, &self.config.score_import_access)
++            .stage_from_snapshot(accepted, effects, self.orchestra_access())
+     }
+
+@@ -1979,4 +2004,36 @@ impl Session {
+     }
+
++    /// Share the current orchestra with one replayable host window.
++    pub fn csound_window(&self) -> Result<rustel_csound::Program, String> {
++        self.csound().program()?.for_window()
++    }
++
 +    /// Resolve score instruments alongside the host's samples, off the audio thread.
 +    pub fn instrument_lookup<'a>(
 +        &'a self,
 +        samples: &'a dyn rustel_voice::SampleLookup,
++        orchestra: Option<&'a rustel_csound::Program>,
 +    ) -> impl rustel_voice::SampleLookup + 'a {
-+        crate::csound::Lookup {
-+            samples,
-+            state: self.csound(),
++        crate::csound::WindowLookup {
++            inner: crate::csound::Lookup {
++                samples,
++                state: self.csound(),
++            },
++            orchestra,
 +        }
 +    }
 +
@@ -97,6 +582,32 @@ index 096da10..63ba054 100644
 +
      pub fn last_evaluate_source(&self) -> EvaluateSource {
          self.last_path
+diff --git a/crates/runtime/src/session/assets.rs b/crates/runtime/src/session/assets.rs
+index 6e738a1..9c9321b 100644
+--- a/crates/runtime/src/session/assets.rs
++++ b/crates/runtime/src/session/assets.rs
+@@ -53,4 +53,21 @@ impl Session {
+     }
+
++    pub fn enable_sample_packs(&mut self, packs: &[&str]) -> Result<(), RuntimeError> {
++        let library = SampleLibrary::load_default_sources_async(Some(packs))
++            .map_err(RuntimeError::Message)?;
++        library.set_direct_diagnostic_logging(self.direct_diagnostic_logging);
++        library.set_render_rate(self.config.sample_rate);
++        if let Some(folder) = self.config.set_folder.as_deref() {
++            library
++                .adopt_set_folder(folder)
++                .map_err(RuntimeError::Message)?;
++        }
++        self.adopt_default_library(DefaultLibrary {
++            library: Arc::new(library),
++            unread_set: None,
++        });
++        Ok(())
++    }
++
+     /// Starts the default library as this session needs it.
+     fn default_library(&self) -> impl Fn() -> Result<DefaultLibrary, String> + 'static {
 diff --git a/crates/runtime/src/supercollider.rs b/crates/runtime/src/supercollider.rs
 index bbb4255..33acb1d 100644
 --- a/crates/runtime/src/supercollider.rs

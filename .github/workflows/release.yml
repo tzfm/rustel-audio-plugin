@@ -27,6 +27,7 @@ jobs:
             platform: macos-universal
     env:
       ARCHIVE: Rustel-${{ matrix.platform }}.zip
+      RUSTEL_LICENSES: LICENSE.txt
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -49,25 +50,30 @@ jobs:
         run: |
           $metadata = cargo metadata --locked --format-version 1 --filter-platform (rustc --print host-tuple) | ConvertFrom-Json -AsHashtable
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          function Copy-LicenseFiles($crate, $pattern, $folder) {
+          Copy-Item LICENSE LICENSE.txt
+          function Add-LicenseText($crate, $pattern) {
             $package = $metadata.packages | Where-Object name -eq $crate
-            $files = Get-Item -Path (Join-Path (Split-Path $package.manifest_path) $pattern)
+            $files = Get-Item -Path (Join-Path (Split-Path $package.manifest_path) $pattern) | Sort-Object Name
             if (!$files) { throw "Missing notices for $crate" }
-            $dir = New-Item -ItemType Directory -Path "licenses/$folder" -Force
-            $files | Copy-Item -Destination $dir.FullName
+            foreach ($file in $files) {
+              Add-Content LICENSE.txt "`n--- $crate / $($file.Name) ---`n"
+              Add-Content LICENSE.txt (Get-Content -LiteralPath $file.FullName -Raw)
+            }
           }
-          Copy-LicenseFiles rustel-engine ../../NOTICE.md rustel
-          Copy-LicenseFiles rustel-engine ../../LICENSE rustel
-          Copy-LicenseFiles rustel-hydra LICENSE* rustel-hydra
-          Copy-LicenseFiles rustel-hydra NOTICE.md rustel-hydra
-          Copy-LicenseFiles rustel-core LICENSE-* rustel/crates/core
-          Copy-LicenseFiles rustel-jsruntime LICENSE-* rustel/crates/jsruntime
-          Copy-LicenseFiles epaint_default_fonts fonts/*.txt epaint_default_fonts
-          Copy-LicenseFiles baseview LICENSE-MIT baseview
-          Copy-LicenseFiles egui-baseview LICENSE-MIT egui-baseview
-          if (!$IsLinux) { Copy-LicenseFiles fragile LICENSE fragile }
-          Copy-LicenseFiles rfd LICENSE rfd
-          Copy-LicenseFiles vst3 LICENSE-* vst3
+          Add-LicenseText rustel-engine ../../NOTICE.md
+          Add-LicenseText rustel-engine ../../LICENSE
+          Add-LicenseText rustel-hydra LICENSE*
+          Add-LicenseText rustel-hydra NOTICE.md
+          Add-LicenseText rustel-core LICENSE-*
+          Add-LicenseText rustel-jsruntime LICENSE-*
+          Add-Content LICENSE.txt "`n--- nice-plug / LICENSE ---`n"
+          Add-Content LICENSE.txt (Get-Content -LiteralPath licenses/nice-plug.txt -Raw)
+          Add-LicenseText epaint_default_fonts fonts/*.txt
+          Add-LicenseText baseview LICENSE-MIT
+          Add-LicenseText egui-baseview LICENSE-MIT
+          if (!$IsLinux) { Add-LicenseText fragile LICENSE }
+          Add-LicenseText rfd LICENSE
+          Add-LicenseText vst3 LICENSE-*
 
       - name: Build Windows VST3
         if: runner.os == 'Windows'
@@ -76,10 +82,8 @@ jobs:
           $env:RUSTFLAGS = "--remap-path-prefix=$HOME=deps --remap-path-prefix=$PWD=."
           cargo build --locked --release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $dir = "Rustel.vst3/Contents/x86_64-win"
-          New-Item -ItemType Directory -Path $dir -Force
-          Copy-Item target/release/rustel_plugin.dll "$dir/Rustel.vst3"
-          Compress-Archive -Path Rustel.vst3,LICENSE,README.md,docs,licenses -DestinationPath $env:ARCHIVE
+          Copy-Item target/release/rustel_plugin.dll Rustel.vst3
+          Compress-Archive -Path Rustel.vst3,LICENSE.txt -DestinationPath $env:ARCHIVE
 
       - name: Build Linux VST3
         if: runner.os == 'Linux'
@@ -88,7 +92,7 @@ jobs:
           export RUSTFLAGS="--remap-path-prefix=$HOME=deps --remap-path-prefix=$PWD=."
           cargo build --locked --release
           install -D target/release/librustel_plugin.so Rustel.vst3/Contents/x86_64-linux/Rustel.so
-          zip -qr "$ARCHIVE" Rustel.vst3 LICENSE README.md docs licenses
+          zip -qr "$ARCHIVE" Rustel.vst3 LICENSE.txt
 
       - name: Build universal macOS VST3
         if: runner.os == 'macOS'
@@ -110,7 +114,7 @@ jobs:
           plutil -insert CFBundleVersion -string "$BUNDLE_VERSION" "$plist"
           codesign --force --sign - Rustel.vst3
           codesign --verify --strict Rustel.vst3
-          zip -qr "$ARCHIVE" Rustel.vst3 LICENSE README.md docs licenses
+          zip -qr "$ARCHIVE" Rustel.vst3 LICENSE.txt
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -140,10 +144,10 @@ jobs:
           Download the ZIP for Windows x64, Linux x64 or universal macOS.
 
           1. Quit your DAW and extract the ZIP.
-          2. Copy the entire `Rustel.vst3` folder to your VST3 directory. Replace the previous version if installed.
+          2. Replace any previous copy of `Rustel.vst3` in your VST3 directory. On Windows this is now a single file. On Linux and macOS keep the bundle intact.
           3. Reopen your DAW, rescan plugins and load rustel as an instrument.
 
-          See `README.md` in the ZIP for audio and MIDI routing.
+          [Audio and MIDI routing](https://github.com/tzfm/rustel-audio-plugin#stereo-outputs)
           EOF
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "rustel VST3 $GITHUB_REF_NAME" --notes-file notes.md "${flags[@]}" \

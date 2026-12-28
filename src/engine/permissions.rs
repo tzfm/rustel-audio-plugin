@@ -1,4 +1,4 @@
-use rustel_engine::{SessionConfig, transpiler::script_imports};
+use rustel_engine::{RuntimeError, SessionConfig, transpiler::script_imports};
 use rustel_runtime::{
     LOCAL_FILES, ScoreSampleAccess, SourceRule, import_origin, lint,
     sample_fetch::web_address,
@@ -19,13 +19,41 @@ pub(super) fn requested(
             if !has_scripts {
                 add(&mut pending, Permission::ScriptFolder);
             }
-        } else if let Ok(url) = web_address(&spec)
-            && url.username().is_empty()
-            && url.password().is_none()
-            && let Ok(origin) = import_origin(&url.origin().ascii_serialization())
+        } else if let Some(origin) = origin(&spec)
             && !config.score_import_access.origins().contains(&origin)
         {
             add(&mut pending, Permission::Script(origin));
+        }
+    }
+    if source.contains("loadOrc")
+        && let Some(access) = &config.orchestra_import_access
+    {
+        let code = lint::code_only(source);
+        for (at, _) in code.match_indices("loadOrc") {
+            if code[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.')) {
+                continue;
+            }
+            let Some(args) = code[at + "loadOrc".len()..].trim_start().strip_prefix('(') else {
+                continue;
+            };
+            let Some(spec) = sounds::string_argument(&source[source.len() - args.len()..]) else {
+                continue;
+            };
+            let origin = if spec.starts_with("github:") {
+                Some("https://raw.githubusercontent.com".to_owned())
+            } else if spec.starts_with("https:") || spec.starts_with("http:") {
+                origin(&spec)
+            } else {
+                if !access.has_local_root() {
+                    add(&mut pending, Permission::OrchestraFolder);
+                }
+                None
+            };
+            if let Some(origin) = origin
+                && !access.origins().contains(&origin)
+            {
+                add(&mut pending, Permission::Orchestra(origin));
+            }
         }
     }
     if source.contains("samples") {
@@ -46,6 +74,29 @@ pub(super) fn requested(
         }
     }
     pending
+}
+
+fn origin(spec: &str) -> Option<String> {
+    let url = web_address(spec).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    import_origin(&url.origin().ascii_serialization()).ok()
+}
+
+pub(super) fn refused_import(error: &RuntimeError, pending: &mut Vec<Permission>) {
+    let request = match error {
+        RuntimeError::UntrustedImport { origin } => Permission::Script(origin.clone()),
+        RuntimeError::UntrustedOrchestra { origin } => Permission::Orchestra(origin.clone()),
+        RuntimeError::OrchestraFolder => Permission::OrchestraFolder,
+        RuntimeError::CsoundPermission => Permission::builtins(),
+        RuntimeError::UntrustedCsound { digest, name } => Permission::Csound {
+            digest: digest.clone(),
+            name: format!("Csound · {name} · {digest:.8}"),
+        },
+        _ => return,
+    };
+    add(pending, request);
 }
 
 fn add(pending: &mut Vec<Permission>, request: Permission) {

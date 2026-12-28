@@ -143,6 +143,7 @@ impl Output {
         messages: &[Message],
         start: f64,
         step: f64,
+        offset: usize,
     ) {
         let boundary = start + step * 1e-6;
         let end = messages.partition_point(|m| m.cycle <= boundary);
@@ -168,7 +169,7 @@ impl Output {
             if message.cycle >= start || off.cycle <= boundary {
                 continue;
             }
-            if !send(context, 0, message.wire) {
+            if !send(context, offset, message.wire) {
                 break;
             }
             self.pending.push(off);
@@ -183,9 +184,9 @@ impl Output {
         messages: &[Message],
         start: f64,
         step: f64,
-        frames: usize,
+        frames: std::ops::Range<usize>,
     ) {
-        if frames == 0 {
+        if frames.is_empty() {
             return;
         }
         if self.phase == Phase::Flushing {
@@ -194,20 +195,24 @@ impl Output {
                 return;
             }
         }
-        let offset = |cycle: f64| ((cycle - start) / step - 1e-6).ceil().max(0.) as usize;
+        let offset = |cycle: f64| {
+            frames
+                .start
+                .saturating_add(((cycle - start) / step - 1e-6).ceil().max(0.) as usize)
+        };
         let first = if self.phase == Phase::Chase {
             if messages.is_empty() {
                 return;
             }
             self.phase = Phase::Running;
-            self.chase(context, messages, start, step);
+            self.chase(context, messages, start, step, frames.start);
             messages.partition_point(|m| m.cycle < start)
         } else {
             messages.partition_point(|m| m.cycle <= start - step + step * 1e-6)
         };
         for message in &messages[first..] {
             let time = offset(message.cycle);
-            if time >= frames {
+            if time >= frames.end {
                 break;
             }
             if message.release.is_some_and(|off| off.cycle <= start) {
@@ -244,6 +249,6 @@ impl Output {
                 self.pending.insert(index, off);
             }
         }
-        self.release_through(context, frames - 1, offset);
+        self.release_through(context, frames.end - 1, offset);
     }
 }
