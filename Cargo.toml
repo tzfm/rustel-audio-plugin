@@ -1,6 +1,6 @@
 [package]
 name = "rustel-plugin"
-version = "0.1.0"
+version = "0.0.1-alpha"
 edition = "2024"
 rust-version = "1.100"
 license = "AGPL-3.0-or-later"
@@ -14,12 +14,29 @@ crate-type = ["cdylib"]
 nice-plug = { version = "0.4.2", default-features = false, features = ["editor", "vst3"] }
 nice-plug-egui = "0.6"
 egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
-rustel-engine = { git = "https://github.com/tzfm/rustel", rev = "e748fb5b6493b99bb92985409db450d286e0a55b", features = ["session"] }
-rustel-runtime = { git = "https://github.com/tzfm/rustel", rev = "e748fb5b6493b99bb92985409db450d286e0a55b", default-features = false }
+raw-window-handle = "0.6"
+rustel-engine = { path = ".rustel/crates/engine", features = ["session"] }
+rustel-runtime = { path = ".rustel/crates/runtime", default-features = false, features = ["hydra", "supercollider"] }
+rustel-hydra = { git = "https://github.com/tzfm/rustel-hydra.git", tag = "v0.2.3" }
+rustel-midi = { path = ".rustel/crates/midi", default-features = false }
+rustel-supercollider = { path = ".rustel/crates/supercollider", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 crossbeam-queue = "0.3"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+fragile = "2.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSResponder", "NSView", "NSWindow", "NSEvent"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13.2", default-features = false, features = ["allow-unsafe-code", "dl-libxcb"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

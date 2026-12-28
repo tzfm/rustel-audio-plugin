@@ -14,13 +14,25 @@ pub(super) fn orbits(
     ui: &mut Ui,
     p: Palette,
     monitor: &Monitor,
-    assigned: &[bool; MAX_ORBITS],
+    assigned: &[Option<String>; MAX_ORBITS],
     levels: &mut [f32; MAX_ORBITS],
-) {
+) -> bool {
+    for (i, level) in levels.iter_mut().enumerate() {
+        let peak = f32::from_bits(monitor.orbits[i].swap(0, Ordering::Relaxed));
+        *level = if assigned[i].is_some() {
+            peak.max(*level * 0.86)
+        } else {
+            0.
+        };
+    }
+    let count = assigned.iter().flatten().count();
+    if count == 0 {
+        return false;
+    }
     let rect = ui.max_rect();
     let y = rect.center().y;
     let painter = ui.painter();
-    painter.hline(rect.x_range(), rect.bottom(), (1., p.edge));
+    painter.hline(rect.x_range(), rect.top(), (1., p.edge));
     painter.text(
         pos2(rect.left() + 18., y),
         Align2::LEFT_CENTER,
@@ -28,10 +40,13 @@ pub(super) fn orbits(
         FontId::monospace(10.),
         p.muted,
     );
-    let step = (rect.width() - 78.) / MAX_ORBITS as f32;
-    for (i, level) in levels.iter_mut().enumerate() {
-        let peak = f32::from_bits(monitor.orbits[i].swap(0, Ordering::Relaxed));
-        *level = peak.max(*level * 0.86);
+    let step = ((rect.width() - 78.) / count as f32).min(92.).floor();
+    let cells = ((step - 23.) / 5.).max(2.) as usize;
+    let mut x = rect.left() + 77.;
+    for (i, level) in levels.iter().enumerate() {
+        if assigned[i].is_none() {
+            continue;
+        }
         let db = 20. * level.log10();
         let color = if db >= -1. {
             p.red
@@ -40,23 +55,21 @@ pub(super) fn orbits(
         } else {
             p.green
         };
-        let x = rect.left() + 77. + i as f32 * step;
         painter.text(
             pos2(x + 4., y),
             Align2::RIGHT_CENTER,
             i,
             FontId::monospace(10.),
-            if assigned[i] || db >= -48. {
-                p.accent
-            } else {
-                p.muted
-            },
+            p.accent,
         );
-        for (j, threshold) in [-48., -24., -12., -3.].into_iter().enumerate() {
+        for j in 0..cells {
+            let threshold = -48. + 45. * j as f32 / (cells - 1) as f32;
             let cell = Rect::from_center_size(pos2(x + 10. + j as f32 * 5., y), vec2(3., 8.));
             painter.rect_filled(cell, 1, if db >= threshold { color } else { p.edge });
         }
+        x += step;
     }
+    true
 }
 
 pub(super) fn show(

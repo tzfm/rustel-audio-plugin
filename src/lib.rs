@@ -1,15 +1,27 @@
+mod catalog;
 mod editor;
 mod engine;
+mod midi;
 mod pattern;
 mod playback;
+mod preview;
 mod settings;
+mod visuals;
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 
 use nice_plug::prelude::*;
 use nice_plug_egui::EguiEditor;
 use pattern::{Controls, Monitor};
 use playback::Player;
+use rustel_engine::audio::MAX_ORBITS;
+
+const TRACK_CHANNELS: usize = rustel_engine::audio::input::MAX_INPUT_CHANNELS;
+const TRACK_PAIRS: usize = TRACK_CHANNELS / 2;
+
+fn input_name(channel: usize) -> String {
+    format!("in:{channel}")
+}
 
 #[derive(Default)]
 struct Rustel {
@@ -25,10 +37,42 @@ impl Plugin for Rustel {
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
+        main_input_channels: NonZeroU32::new(2),
         main_output_channels: NonZeroU32::new(2),
-        ..AudioIOLayout::const_default()
+        aux_input_ports: &[new_nonzero_u32(2); TRACK_PAIRS - 1],
+        aux_output_ports: &[new_nonzero_u32(2); MAX_ORBITS],
+        names: PortNames {
+            main_input: Some("Input 1/2"),
+            aux_inputs: &[
+                "Input 3/4",
+                "Input 5/6",
+                "Input 7/8",
+                "Input 9/10",
+                "Input 11/12",
+                "Input 13/14",
+                "Input 15/16",
+                "Input 17/18",
+                "Input 19/20",
+                "Input 21/22",
+                "Input 23/24",
+                "Input 25/26",
+                "Input 27/28",
+                "Input 29/30",
+                "Input 31/32",
+                "Input 33/34",
+            ],
+            main_output: Some("Mix"),
+            aux_outputs: &[
+                "Orbit 0", "Orbit 1", "Orbit 2", "Orbit 3", "Orbit 4", "Orbit 5", "Orbit 6",
+                "Orbit 7", "Orbit 8", "Orbit 9", "Orbit 10", "Orbit 11", "Orbit 12", "Orbit 13",
+                "Orbit 14", "Orbit 15",
+            ],
+            ..PortNames::const_default()
+        },
     }];
     const SAMPLE_ACCURATE_AUTOMATION: bool = true;
+    const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
+    const MIDI_OUTPUT: MidiConfig = MidiConfig::MidiCCs;
 
     type Editor = EguiEditor<editor::Panel>;
     type SysExMessage = ();
@@ -55,6 +99,7 @@ impl Plugin for Rustel {
             Arc::clone(&self.monitor),
         ) {
             Ok(player) => {
+                self.controls.bank.active.store(true, Ordering::Release);
                 self.player = Some(player);
                 true
             }
@@ -67,6 +112,7 @@ impl Plugin for Rustel {
 
     fn reset(&mut self) {
         self.monitor.stop();
+        self.monitor.preview.cancel();
         if let Some(player) = &mut self.player {
             player.reset();
         }
@@ -75,17 +121,18 @@ impl Plugin for Rustel {
     fn process(
         &mut self,
         buffer: &mut Buffer,
-        _: &mut AuxiliaryBuffers,
+        aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let Some(player) = &mut self.player else {
             return ProcessStatus::Error("Rustel is inactive");
         };
-        player.render(buffer, context.transport(), &self.controls, &self.monitor);
+        player.render(buffer, aux, context, &self.controls, &self.monitor);
         ProcessStatus::KeepAlive
     }
 
     fn deactivate(&mut self) {
+        self.controls.bank.active.store(false, Ordering::Release);
         self.player = None;
         self.monitor.stop();
     }

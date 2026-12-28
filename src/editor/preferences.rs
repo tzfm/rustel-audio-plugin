@@ -1,12 +1,22 @@
-use std::{fmt::Write as _, sync::Arc};
+use std::sync::{Arc, atomic::Ordering};
 
-use egui::{Align2, Button, Frame, RichText, ScrollArea, TextEdit, Ui};
+use egui::{Button, Frame, RichText, ScrollArea, Ui};
 
-use super::Palette;
+use nice_plug::prelude::ParamSetter;
+
+use super::{Palette, routing};
 use crate::pattern::{Controls, Monitor};
 use crate::settings::{self, Events, Library, Permission, Settings, Theme};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    General,
+    Routing,
+    Hydra,
+}
+
 pub(super) struct Preferences {
+    tab: Tab,
     saved: Arc<Settings>,
     pub draft: Settings,
     error: Option<String>,
@@ -15,10 +25,10 @@ pub(super) struct Preferences {
 
 impl Preferences {
     fn observe(&mut self, controls: &Controls, monitor: &Monitor) {
-        let bank = controls.bank.lock().expect("patterns");
+        let bank = controls.bank.slots();
         let report = monitor.report.lock().expect("report");
         for (pattern, feedback) in bank.iter().zip(&report.slots) {
-            if !feedback.requests.is_empty() && pattern.source == *feedback.checked {
+            if !feedback.requests.is_empty() && feedback.checked.matches(pattern) {
                 for request in &feedback.requests {
                     if !self.requests.contains(request) {
                         self.requests.push(request.clone());
@@ -55,6 +65,7 @@ impl Preferences {
         Self {
             draft: (*saved).clone(),
             saved,
+            tab: Tab::General,
             error: None,
             requests: Vec::new(),
         }
@@ -66,115 +77,132 @@ impl Preferences {
         p: Palette,
         controls: &Controls,
         monitor: &Monitor,
-    ) -> bool {
+        setter: &ParamSetter<'_>,
+        hydra_error: Option<&str>,
+    ) {
         let current = settings::current();
         if !Arc::ptr_eq(&current, &self.saved) {
-            *self = Self::new();
+            *self = Self {
+                tab: self.tab,
+                ..Self::new()
+            };
         }
-        self.observe(controls, monitor);
-        let mut close = false;
         Frame::NONE.inner_margin(16).show(ui, |ui| {
-            ui.columns(2, |columns| {
-                let [display, input] = columns else { return };
-                display.horizontal(|ui| {
-                    options(
-                        ui,
-                        "Theme",
-                        &mut self.draft.theme,
-                        [
-                            (Theme::Dark, "Dark"),
-                            (Theme::Light, "Light"),
-                            (Theme::Dusk, "Dusk"),
-                        ],
-                    );
-                });
-                display.horizontal(|ui| {
-                    options(
-                        ui,
-                        "Highlights",
-                        &mut self.draft.events,
-                        [
-                            (Events::Fade, "Fade"),
-                            (Events::Solid, "Solid"),
-                            (Events::Off, "Off"),
-                        ],
-                    );
-                });
-                input.horizontal(|ui| {
-                    ui.checkbox(&mut self.draft.vim, "Vim keys");
-                    ui.checkbox(&mut self.draft.live_edit, "Edit while playing");
-                });
-                input.checkbox(&mut self.draft.large_text, "Large text");
-            });
-            ui.add_space(12.);
-            ui.separator();
-            ui.add_space(4.);
             ui.horizontal(|ui| {
-                ui.strong("Permissions");
-                ui.weak("Applies to all instances");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.checkbox(&mut self.draft.library.banks, "Preload rustel sample banks")
-                        .on_hover_text("Downloads manifests and samples as needed");
-                });
+                ui.selectable_value(&mut self.tab, Tab::General, "General");
+                ui.selectable_value(&mut self.tab, Tab::Routing, "Routing");
+                ui.selectable_value(&mut self.tab, Tab::Hydra, "Hydra");
             });
-            let spacing = ui.spacing().item_spacing.y;
-            let stride = 28. + spacing;
-            let rows = ((ui.available_height() - 38. + spacing) / stride).floor();
-            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-            let mut action = None;
-            ScrollArea::vertical()
-                .id_salt("permissions")
-                .max_height(rows * stride - spacing)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let library = &self.saved.library;
-                    for request in &self.requests {
-                        if !request.is_folder() {
-                            let saved = allowed(library, request).then(|| request.target());
-                            row(ui, p, request, saved, &mut action);
-                        }
-                    }
-                    for (kind, path) in [
-                        (Permission::ScriptFolder, &library.scripts),
-                        (Permission::SampleFolder, &library.folder),
-                    ] {
-                        let requested = path.is_empty() && self.requests.contains(&kind);
-                        row(ui, p, &kind, (!requested).then_some(path), &mut action);
-                    }
-                    for request in library
-                        .origins
-                        .split_whitespace()
-                        .map(|s| Permission::Script(s.into()))
-                        .chain(
-                            library
-                                .sources
-                                .split_whitespace()
-                                .map(|s| Permission::Samples(s.into())),
-                        )
-                    {
-                        if !self.requests.contains(&request) {
-                            row(ui, p, &request, Some(request.target()), &mut action);
-                        }
-                    }
-                });
-            if let Some((request, allow)) = action {
-                request.change(&mut self.draft.library, allow);
-            }
-            self.apply();
-            ui.add_space((ui.available_height() - 30.).max(4.));
-            ui.horizontal(|ui| {
-                if ui.button("Done").clicked() {
-                    close = true;
+            ui.add_space(8.);
+            if self.tab == Tab::Hydra {
+                let mut open = controls.hydra_open.load(Ordering::Relaxed);
+                if ui.checkbox(&mut open, "Show Hydra window").changed() {
+                    controls.hydra_open.store(open, Ordering::Relaxed);
                 }
+                let mut pinned = controls.hydra_pinned.load(Ordering::Relaxed);
+                if ui.checkbox(&mut pinned, "Keep on top").changed() {
+                    controls.hydra_pinned.store(pinned, Ordering::Relaxed);
+                }
+                if let Some(error) = hydra_error {
+                    ui.colored_label(p.red, error);
+                }
+            } else if self.tab == Tab::Routing {
+                let routes = Arc::clone(
+                    &monitor.report.lock().expect("report").slots[controls.slot()].routes,
+                );
+                let last = monitor.last_key.load(Ordering::Relaxed);
+                routing::show(ui, p, &routes, &controls.keys, setter, last);
+            } else {
+                self.observe(controls, monitor);
+                ui.columns(2, |columns| {
+                    let [display, input] = columns else { return };
+                    display.horizontal(|ui| {
+                        options(
+                            ui,
+                            "Theme",
+                            &mut self.draft.theme,
+                            [
+                                (Theme::Dark, "Dark"),
+                                (Theme::Light, "Light"),
+                                (Theme::Dusk, "Dusk"),
+                            ],
+                        );
+                    });
+                    display.horizontal(|ui| {
+                        options(
+                            ui,
+                            "Highlights",
+                            &mut self.draft.events,
+                            [
+                                (Events::Fade, "Fade"),
+                                (Events::Solid, "Solid"),
+                                (Events::Off, "Off"),
+                            ],
+                        );
+                    });
+                    input.checkbox(&mut self.draft.vim, "Vim keys");
+                    input.checkbox(&mut self.draft.live_edit, "Edit while playing");
+                });
+                ui.add_space(12.);
+                ui.separator();
+                ui.add_space(4.);
+                ui.horizontal(|ui| {
+                    ui.strong("Permissions").on_hover_text(
+                        "Blocked sources appear here. Only allow scripts you trust.",
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.checkbox(&mut self.draft.library.banks, "Use rustel sample banks")
+                            .on_hover_text(
+                                "Loads bank catalogs and downloads the samples your patterns use",
+                            );
+                    });
+                });
                 if let Some(error) = &self.error {
                     ui.add(egui::Label::new(RichText::new(error).color(p.red)).truncate())
                         .on_hover_text(error);
-                } else {
-                    ui.weak("Blocked sources appear here. Only allow scripts you trust.");
                 }
-            });
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                let mut action = None;
+                ScrollArea::vertical()
+                    .id_salt("permissions")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let library = &self.saved.library;
+                        for request in &self.requests {
+                            if !request.is_folder() {
+                                let saved = allowed(library, request).then(|| request.target());
+                                row(ui, p, request, saved, &mut action);
+                            }
+                        }
+                        for (kind, path) in [
+                            (Permission::ScriptFolder, &library.scripts),
+                            (Permission::SampleFolder, &library.folder),
+                        ] {
+                            let requested = path.is_empty() && self.requests.contains(&kind);
+                            row(ui, p, &kind, (!requested).then_some(path), &mut action);
+                        }
+                        for request in library
+                            .origins
+                            .split_whitespace()
+                            .map(|s| Permission::Script(s.into()))
+                            .chain(
+                                library
+                                    .sources
+                                    .split_whitespace()
+                                    .map(|s| Permission::Samples(s.into())),
+                            )
+                        {
+                            if !self.requests.contains(&request) {
+                                row(ui, p, &request, Some(request.target()), &mut action);
+                            }
+                        }
+                    });
+                if let Some((request, allow)) = action {
+                    request.change(&mut self.draft.library, allow);
+                }
+                self.apply();
+            }
         });
-        close
     }
 }
 
@@ -264,72 +292,5 @@ fn row(
                 *action = Some((request.clone(), false));
             }
         })
-    });
-}
-
-pub(super) fn samples(
-    ui: &mut Ui,
-    p: Palette,
-    search: &mut String,
-    sounds: &[(String, usize)],
-    mut source: Option<&mut String>,
-) {
-    let rect = ui.max_rect();
-    ui.painter().rect_filled(rect, 0, p.panel);
-    ui.painter()
-        .vline(rect.left(), rect.y_range(), (1., p.edge));
-    Frame::NONE.inner_margin(10).show(ui, |ui| {
-        ui.add(
-            TextEdit::singleline(search)
-                .align(Align2::LEFT_CENTER)
-                .hint_text("Find samples")
-                .desired_width(f32::INFINITY),
-        );
-        ui.add_space(5.);
-        let query = search.to_lowercase();
-        let filtered: Vec<_> = sounds
-            .iter()
-            .filter(|(s, _)| s.to_lowercase().contains(&query))
-            .collect();
-        if filtered.is_empty() {
-            ui.weak("No matches");
-        }
-        ScrollArea::vertical().show_rows(ui, 28., filtered.len(), |ui, rows| {
-            for (name, count) in &filtered[rows] {
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_sized(
-                            [ui.available_width() - 36., 28.],
-                            Button::new(RichText::new(name).monospace()).truncate(),
-                        )
-                        .on_hover_text("Copy sound name")
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(name.clone());
-                    }
-                    if ui
-                        .add_enabled(
-                            source.is_some(),
-                            Button::new(RichText::new("+").color(if source.is_some() {
-                                p.fg
-                            } else {
-                                p.muted
-                            }))
-                            .min_size(egui::vec2(28., 28.)),
-                        )
-                        .on_hover_text(format!("Add a lane · {count} variants"))
-                        .clicked()
-                        && let Some(source) = source.as_deref_mut()
-                    {
-                        if !source.is_empty() && !source.ends_with('\n') {
-                            source.push('\n');
-                        }
-                        if let Ok(literal) = serde_json::to_string(name) {
-                            let _ = write!(source, "$: s({literal})");
-                        }
-                    }
-                });
-            }
-        });
     });
 }

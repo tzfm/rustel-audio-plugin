@@ -30,7 +30,6 @@ pub(crate) struct Settings {
     pub theme: Theme,
     pub vim: bool,
     pub live_edit: bool,
-    pub large_text: bool,
     pub events: Events,
     pub library: Library,
 }

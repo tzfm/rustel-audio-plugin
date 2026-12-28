@@ -7,11 +7,12 @@ use egui::{
     vec2,
 };
 
-use super::Palette;
+use super::{Language, Palette};
 use crate::pattern::Highlight;
 use crate::settings::{Events, Settings};
 
 pub(super) struct Decor<'a> {
+    pub language: Language,
     pub events: &'a [Highlight],
     pub cycle: f64,
     pub cps: f64,
@@ -77,9 +78,14 @@ enum Mode {
 #[derive(Default)]
 pub(super) struct Code {
     mode: Mode,
+    focus_requested: bool,
 }
 
 impl Code {
+    pub(super) fn request_focus(&mut self) {
+        self.focus_requested = true;
+    }
+
     pub(super) fn mode(&self) -> &'static str {
         match self.mode {
             Mode::Normal => "VIM NORMAL",
@@ -98,7 +104,7 @@ impl Code {
     ) -> bool {
         let active = decor.marks(source.as_str());
         let vim = decor.settings.vim;
-        let size = if decor.settings.large_text { 18. } else { 15. };
+        let size = egui::TextStyle::Body.resolve(ui.style()).size + 2.;
         let id = ui.make_persistent_id(("source", slot));
         if vim && ui.memory(|m| m.has_focus(id)) {
             ui.input_mut(|input| {
@@ -118,7 +124,7 @@ impl Code {
         let painter = ui.painter_at(bounds);
         let background = painter.add(Shape::Noop);
         let mut layout = |ui: &Ui, buf: &dyn TextBuffer, width: f32| {
-            let job = highlight(buf.as_str(), width, palette, &active, decor.error, size);
+            let job = highlight(buf.as_str(), width, palette, &active, decor, size);
             ui.fonts_mut(|fonts| fonts.layout_job(job))
         };
         let output = ScrollArea::vertical()
@@ -146,6 +152,9 @@ impl Code {
                     .show(ui)
             })
             .inner;
+        if std::mem::take(&mut self.focus_requested) {
+            output.response.request_focus();
+        }
         let cursor = output
             .cursor_range
             .map(|c| output.galley.layout_from_cursor(c.primary).row);
@@ -302,7 +311,7 @@ fn highlight(
     width: f32,
     p: Palette,
     active: &[Mark],
-    error: Option<&Range<usize>>,
+    decor: &Decor<'_>,
     size: f32,
 ) -> LayoutJob {
     let mut job = LayoutJob {
@@ -315,13 +324,13 @@ fn highlight(
         .iter()
         .filter(|mark| text.get(mark.bytes.clone()).is_some())
         .peekable();
-    let error = error.map(|span| {
+    let error = decor.error.map(|span| {
         let from = text.floor_char_boundary(span.start.min(text.len().saturating_sub(1)));
         from..text.ceil_char_boundary(span.end.max(from + 1).min(text.len()))
     });
     let mut from = 0;
     loop {
-        let (length, color) = token(&text[from..], p);
+        let (length, color) = token(&text[from..], p, decor.language);
         let end = from + length;
         loop {
             while active.next_if(|mark| mark.bytes.end <= from).is_some() {}
@@ -363,15 +372,27 @@ fn split_at_mark(span: Option<&Range<usize>>, from: usize, to: &mut usize) -> bo
     false
 }
 
-fn token(text: &str, p: Palette) -> (usize, Color32) {
+fn token(text: &str, p: Palette, language: Language) -> (usize, Color32) {
     let mut chars = text.char_indices();
     let Some((_, first)) = chars.next() else {
         return (0, p.fg);
     };
+    let tidal = language == Language::Tidal;
+    let sc = language == Language::SuperCollider;
     match first {
-        '/' if text.starts_with("//") => (text.find('\n').unwrap_or(text.len()), p.muted),
-        '/' if text.starts_with("/*") => {
+        '-' if tidal && text.starts_with("--") => (text.find('\n').unwrap_or(text.len()), p.muted),
+        '{' if tidal && text.starts_with("{-") => {
+            (text[2..].find("-}").map_or(text.len(), |i| i + 4), p.muted)
+        }
+        '/' if !tidal && text.starts_with("//") => (text.find('\n').unwrap_or(text.len()), p.muted),
+        '/' if !tidal && text.starts_with("/*") => {
             (text[2..].find("*/").map_or(text.len(), |i| i + 4), p.muted)
+        }
+        '\\' | '~' if sc => {
+            let end = chars
+                .find(|&(_, c)| !c.is_alphanumeric() && c != '_')
+                .map_or(text.len(), |(i, _)| i);
+            (end, if first == '\\' { p.green } else { p.accent })
         }
         '"' | '\'' | '`' => {
             while let Some((i, ch)) = chars.next() {
@@ -389,11 +410,25 @@ fn token(text: &str, p: Palette) -> (usize, Color32) {
                 .unwrap_or(text.len()),
             p.yellow,
         ),
-        c if c.is_alphabetic() || matches!(c, '$' | '_') => {
+        c if c.is_alphabetic() || c == '_' || c == '$' && language == Language::Strudel => {
             let end = text
-                .find(|c: char| !c.is_alphanumeric() && !matches!(c, '$' | '_'))
+                .find(|c: char| {
+                    !(c.is_alphanumeric()
+                        || c == '_'
+                        || c == '$' && language == Language::Strudel
+                        || tidal && c == '\'')
+                })
                 .unwrap_or(text.len());
             let color = match &text[..end] {
+                _ if language == Language::Mini => p.green,
+                "where" | "in" | "do" | "then" if tidal => p.purple,
+                "arg" | "this" | "nil" | "true" | "false" if sc => p.purple,
+                _ if sc && first.is_uppercase() => p.blue,
+                "s" | "note" | "sound" | "stack"
+                    if matches!(language, Language::Mondo | Language::Tidal) =>
+                {
+                    p.blue
+                }
                 "const" | "let" | "var" | "return" | "function" | "async" | "await" | "if"
                 | "else" => p.purple,
                 _ if text[end..].starts_with(':') => p.accent,

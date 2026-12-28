@@ -32,6 +32,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Prepare rustel
+        shell: bash
+        run: |
+          sh prepare.sh
+          package=$(cargo pkgid --locked)
+          version=${package##*@}
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected tag v$version"
+            exit 1
+          fi
+          echo "BUNDLE_VERSION=${version%%-*}" >> "$GITHUB_ENV"
+
       - name: Collect dependency notices
         shell: pwsh
         run: |
@@ -46,9 +58,14 @@ jobs:
           }
           Copy-LicenseFiles rustel-engine ../../NOTICE.md rustel
           Copy-LicenseFiles rustel-engine ../../LICENSE rustel
+          Copy-LicenseFiles rustel-hydra LICENSE* rustel-hydra
+          Copy-LicenseFiles rustel-hydra NOTICE.md rustel-hydra
           Copy-LicenseFiles rustel-core LICENSE-* rustel/crates/core
           Copy-LicenseFiles rustel-jsruntime LICENSE-* rustel/crates/jsruntime
           Copy-LicenseFiles epaint_default_fonts fonts/*.txt epaint_default_fonts
+          Copy-LicenseFiles baseview LICENSE-MIT baseview
+          Copy-LicenseFiles egui-baseview LICENSE-MIT egui-baseview
+          if (!$IsLinux) { Copy-LicenseFiles fragile LICENSE fragile }
           Copy-LicenseFiles rfd LICENSE rfd
           Copy-LicenseFiles vst3 LICENSE-* vst3
 
@@ -83,15 +100,14 @@ jobs:
           dir=Rustel.vst3/Contents
           mkdir -p "$dir/MacOS"
           lipo -create target/{aarch64,x86_64}-apple-darwin/release/librustel_plugin.dylib -output "$dir/MacOS/Rustel"
-          version=$(cargo pkgid --locked)
           plist="$dir/Info.plist"
           plutil -create xml1 "$plist"
           plutil -insert CFBundleIdentifier -string cc.rustel.vst3 "$plist"
           plutil -insert CFBundleName -string Rustel "$plist"
           plutil -insert CFBundleExecutable -string Rustel "$plist"
           plutil -insert CFBundlePackageType -string BNDL "$plist"
-          plutil -insert CFBundleShortVersionString -string "${version##*@}" "$plist"
-          plutil -insert CFBundleVersion -string "${version##*@}" "$plist"
+          plutil -insert CFBundleShortVersionString -string "$BUNDLE_VERSION" "$plist"
+          plutil -insert CFBundleVersion -string "$BUNDLE_VERSION" "$plist"
           codesign --force --sign - Rustel.vst3
           codesign --verify --strict Rustel.vst3
           zip -qr "$ARCHIVE" Rustel.vst3 LICENSE README.md licenses
@@ -116,6 +132,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum *.zip > SHA256SUMS
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          cat > notes.md <<'EOF'
+          Download the ZIP for Windows x64, Linux x64 or universal macOS.
+
+          1. Quit your DAW and extract the ZIP.
+          2. Copy the entire `Rustel.vst3` folder to your VST3 directory. Replace the previous version if installed.
+          3. Reopen your DAW, rescan plugins and load rustel as an instrument.
+
+          See `README.md` in the ZIP for audio and MIDI routing.
+          EOF
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Rustel $GITHUB_REF_NAME" --notes "Extract the ZIP for your system. Copy Rustel.vst3 to your VST3 folder." \
+            --title "rustel VST3 $GITHUB_REF_NAME" --notes-file notes.md "${flags[@]}" \
             *.zip SHA256SUMS

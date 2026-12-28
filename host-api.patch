@@ -1,0 +1,141 @@
+diff --git a/crates/audio/src/input.rs b/crates/audio/src/input.rs
+index d384e55..925c1a8 100644
+--- a/crates/audio/src/input.rs
++++ b/crates/audio/src/input.rs
+@@ -12,5 +12,5 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+ pub const INPUT_RING_FRAMES: usize = 1 << 16;
+ /// The most input channels read.
+-pub const MAX_INPUT_CHANNELS: usize = 16;
++pub const MAX_INPUT_CHANNELS: usize = 34;
+ /// How far behind the writer the reader sits, in frames: enough for one
+ /// callback of jitter on each side.
+@@ -23,5 +23,5 @@ pub const MAX_GAIN: f32 = 256.0;
+ /// stores each one: the pages of a large zeroed allocation stay untouched,
+ /// and so out of the resident set, until something writes them. Every
+-/// output carries an input ring sized for sixteen channels and a record tap
++/// output carries an input ring and a record tap
+ /// whether or not an input is open or a take is running.
+ pub(crate) fn zeroed_atomics(len: usize) -> Box<[AtomicU32]> {
+@@ -171,6 +171,5 @@ impl InputRing {
+     /// Bytes of the ring the writer has reached. The slots are zeroed
+     /// memory, resident only once written, and every frame is laid out for
+-    /// all sixteen channels, so a mono input reaches as much as a
+-    /// sixteen-channel one: the whole ring after a second or so.
++    /// every channel, so a mono input also reaches the whole ring.
+     pub fn touched_bytes(&self) -> usize {
+         let frames = usize::try_from(self.written()).unwrap_or(usize::MAX);
+diff --git a/crates/audio/src/scalar/inserts.rs b/crates/audio/src/scalar/inserts.rs
+index 51d7d7e..8b6f428 100644
+--- a/crates/audio/src/scalar/inserts.rs
++++ b/crates/audio/src/scalar/inserts.rs
+@@ -1422,9 +1422,5 @@ impl ScalarBackend {
+     }
+
+-    /// The insert a logical slot currently holds.
+-    pub fn orbit_insert_key(
+-        &self,
+-        slot: crate::insert::InsertSlot,
+-    ) -> Option<crate::insert::InsertKey> {
++    fn active_insert_index(&self, slot: crate::insert::InsertSlot) -> Option<usize> {
+         if !slot.is_valid() {
+             return None;
+@@ -1434,6 +1430,24 @@ impl ScalarBackend {
+             .iter()
+             .position(|chain| *chain == Some(slot.chain))?;
++        Some(slot.physical(bus))
++    }
++
++    /// Take the active copy back for reuse or disposal outside the audio callback.
++    pub fn take_insert(
++        &mut self,
++        slot: crate::insert::InsertSlot,
++    ) -> Option<Box<dyn crate::insert::OrbitInsert>> {
++        let index = self.active_insert_index(slot)?;
++        self.orbit_inserts.get_mut(index)?.take()
++    }
++
++    /// The insert a logical slot currently holds.
++    pub fn orbit_insert_key(
++        &self,
++        slot: crate::insert::InsertSlot,
++    ) -> Option<crate::insert::InsertKey> {
++        let index = self.active_insert_index(slot)?;
+         self.orbit_inserts
+-            .get(slot.physical(bus))?
++            .get(index)?
+             .as_ref()
+             .map(|insert| insert.key())
+diff --git a/crates/runtime/src/session.rs b/crates/runtime/src/session.rs
+index 096da10..63ba054 100644
+--- a/crates/runtime/src/session.rs
++++ b/crates/runtime/src/session.rs
+@@ -1979,4 +1979,27 @@ impl Session {
+     }
+
++    /// Resolve score instruments alongside the host's samples, off the audio thread.
++    pub fn instrument_lookup<'a>(
++        &'a self,
++        samples: &'a dyn rustel_voice::SampleLookup,
++    ) -> impl rustel_voice::SampleLookup + 'a {
++        crate::csound::Lookup {
++            samples,
++            state: self.csound(),
++        }
++    }
++
++    /// Build a SynthDef voice for a host-owned backend before its first note.
++    #[cfg(feature = "supercollider")]
++    pub fn supercollider_insert(
++        &self,
++        key: rustel_audio::InsertKey,
++    ) -> Option<Box<dyn rustel_audio::OrbitInsert>> {
++        self.csound
++            .get()?
++            .supercollider_state()
++            .instance(key, self.config.sample_rate)
++    }
++
+     pub fn last_evaluate_source(&self) -> EvaluateSource {
+         self.last_path
+diff --git a/crates/runtime/src/supercollider.rs b/crates/runtime/src/supercollider.rs
+index bbb4255..33acb1d 100644
+--- a/crates/runtime/src/supercollider.rs
++++ b/crates/runtime/src/supercollider.rs
+@@ -1019,10 +1019,5 @@ impl Store {
+     }
+
+-    fn evict_if_needed(&mut self) {
+-        if self.specs.len() <= MAX_RETAINED_SPECS
+-            && self.spec_buffer_bytes <= MAX_RETAINED_BUFFER_BYTES
+-        {
+-            return;
+-        }
++    fn inactive_keys(&self) -> Vec<InsertKey> {
+         let mut active: HashSet<InsertKey> = self.active_keys.iter().copied().collect();
+         active.extend(self.setup_keys.iter().copied());
+@@ -1035,5 +1030,14 @@ impl Store {
+             .collect();
+         inactive.sort_by_key(|k| k.preset);
+-        for key in inactive {
++        inactive
++    }
++
++    fn evict_if_needed(&mut self) {
++        if self.specs.len() <= MAX_RETAINED_SPECS
++            && self.spec_buffer_bytes <= MAX_RETAINED_BUFFER_BYTES
++        {
++            return;
++        }
++        for key in self.inactive_keys() {
+             if self.specs.len() <= MAX_RETAINED_SPECS
+                 && retained_buffer_bytes(&self.specs) <= MAX_RETAINED_BUFFER_BYTES
+@@ -1197,5 +1201,8 @@ impl State {
+     pub(crate) fn commit(&self, candidate: Candidate) {
+         let mut store = self.0.lock().unwrap_or_else(|e| e.into_inner());
+-        let prev_score = std::mem::take(&mut store.score_keys);
++        let mut inactive = store.inactive_keys();
++        inactive.retain(|key| store.specs[key].persistent_nodes.is_empty());
++        let mut prev_score = std::mem::take(&mut store.score_keys);
++        prev_score.extend(inactive);
+         let mut claimed_prev = vec![false; prev_score.len()];
+         let count = candidate.programs.len().min(MAX_ACTIVE_SPECS);

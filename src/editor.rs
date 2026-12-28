@@ -1,5 +1,8 @@
 mod code;
+mod hydra;
 mod preferences;
+mod routing;
+mod samples;
 mod strip;
 
 use std::{
@@ -24,7 +27,7 @@ use crate::pattern::{Controls, Monitor, Pattern};
 use crate::settings::{self, Settings, Theme};
 use code::{Code, Decor};
 use preferences::Preferences;
-use rustel_engine::audio::MAX_ORBITS;
+use rustel_engine::{audio::MAX_ORBITS, transpiler::Language};
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -138,9 +141,11 @@ pub(super) struct Panel {
     levels: [f32; 2],
     orbits: [f32; MAX_ORBITS],
     samples: bool,
-    search: String,
+    browser: samples::Browser,
     preferences: Option<Preferences>,
     rename: Option<usize>,
+    track: TrackInfo,
+    hydra: hydra::Popup,
 }
 
 pub(super) fn create(controls: Arc<Controls>, monitor: Arc<Monitor>) -> Option<EguiEditor<Panel>> {
@@ -160,14 +165,20 @@ pub(super) fn create(controls: Arc<Controls>, monitor: Arc<Monitor>) -> Option<E
             levels: [0.; 2],
             orbits: [0.; MAX_ORBITS],
             samples: false,
-            search: String::new(),
+            browser: samples::Browser::default(),
             preferences: None,
             rename: None,
+            track: TrackInfo::default(),
+            hydra: hydra::Popup::default(),
         },
     )
 }
 
 impl NiceEguiApp for Panel {
+    fn track_info_changed(&mut self, info: TrackInfo) {
+        self.track = info;
+    }
+
     fn build(
         &mut self,
         _: egui::Context,
@@ -195,6 +206,10 @@ impl NiceEguiApp for Panel {
         for y in [top, bottom] {
             painter.hline(rect.x_range(), y, (1., p.edge));
         }
+        let running = self.monitor.running.load(Ordering::Relaxed);
+        let locked = running && !settings.live_edit;
+        let browsing = self.samples && self.preferences.is_none();
+        self.header(&mut child(ui, rect.with_max_y(top)), p, locked, running);
         let Some(host) = &self.host else { return };
         let setter = host.param_setter();
         strip::show(
@@ -205,17 +220,24 @@ impl NiceEguiApp for Panel {
             &self.monitor,
             &mut self.levels,
         );
-        let running = self.monitor.running.load(Ordering::Relaxed);
-        let locked = running && !settings.live_edit;
-        self.header(&mut child(ui, rect.with_max_y(top)), p, locked, running);
         let body = rect.with_min_y(top + 1.).with_max_y(bottom - 1.);
         let mut page = child(ui, body);
         if let Some(prefs) = &mut self.preferences {
-            if prefs.show(&mut page, p, &self.controls, &self.monitor) {
-                self.preferences = None;
-            }
+            prefs.show(
+                &mut page,
+                p,
+                &self.controls,
+                &self.monitor,
+                &setter,
+                self.hydra.error.as_deref(),
+            );
         } else {
             self.pattern(&mut page, p, &settings, running, locked);
+        }
+        self.hydra
+            .sync(self.track.name(), &self.controls, &self.monitor);
+        if browsing && (!self.samples || self.preferences.is_some()) {
+            self.monitor.preview.cancel();
         }
         let active = running || self.levels.iter().any(|&v| v > 0.001);
         ui.ctx()
@@ -223,6 +245,7 @@ impl NiceEguiApp for Panel {
     }
 
     fn editor_closed(&mut self) {
+        self.monitor.preview.cancel();
         self.host = None;
         self.preferences = None;
         self.rename = None;
@@ -262,10 +285,18 @@ impl Panel {
             |start: f32, width: f32| Rect::from_min_size(pos2(start, y - 15.), vec2(width, 30.));
         let slot = self.controls.slot();
         let mut next = slot;
-        let mut bank = self.controls.bank.lock().expect("patterns");
-        let selector = area(x + 148., 224.);
+        let mut bank = self.controls.bank.slots();
+        let group = area(x + 148., 298.);
+        ui.painter()
+            .rect(group, 3, p.bg, (1., p.edge), egui::StrokeKind::Inside);
+        let inner = group.shrink(1.);
+        let action_x = inner.right() - 90.;
+        let selector = inner.with_max_x(action_x);
+        let mut select = child(ui, selector);
+        select.spacing_mut().interact_size.y = selector.height();
+        select.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
         if !locked && self.rename == Some(slot) {
-            let response = ui.place(
+            let response = select.place(
                 selector,
                 TextEdit::singleline(&mut bank[slot].name)
                     .font(FontId::monospace(13.))
@@ -288,7 +319,7 @@ impl Panel {
                 .height(372.)
                 .truncate()
                 .selected_text(RichText::new(title(slot, &bank[slot])).monospace())
-                .show_ui(&mut child(ui, selector), |ui| {
+                .show_ui(&mut select, |ui| {
                     ui.spacing_mut().interact_size.y = 20.;
                     ui.spacing_mut().item_spacing.y = 2.;
                     for (i, pattern) in bank.iter().enumerate() {
@@ -308,22 +339,32 @@ impl Panel {
         let free = bank
             .iter()
             .position(|pattern| pattern.name.is_empty() && pattern.source.is_empty());
-        let mut actions = child(ui, area(x + 380., 147.));
+        let mut actions = child(ui, inner.with_min_x(action_x));
+        actions.spacing_mut().interact_size.y = inner.height();
         if locked {
             actions.disable();
         }
-        let add_rect = area(x + 380., 32.);
-        let mut add = child(&mut actions, add_rect);
-        if free.is_none() {
-            add.disable();
-        }
-        let center = add_rect.center();
-        let new_pattern = button(&mut add, add_rect, "", false, p).accessible_name("New pattern");
-        let stroke = (1.5, if add.is_enabled() { p.fg } else { p.muted });
-        add.painter()
-            .hline(center.x - 5.0..=center.x + 5., center.y, stroke);
-        add.painter()
-            .vline(center.x, center.y - 5.0..=center.y + 5., stroke);
+        let painter = ui.painter();
+        let mut action = |i: f32, title: &str, enabled: bool| {
+            let rect = area(action_x + i * 30., 30.).shrink2(vec2(0., 1.));
+            painter.vline(rect.left(), y - 8.0..=y + 8., (1., p.edge));
+            let mut part = child(&mut actions, rect);
+            if !enabled {
+                part.disable();
+            }
+            let response = part
+                .place(rect, Button::new("").frame(false).min_size(rect.size()))
+                .accessible_name(title);
+            if response.hovered() || response.has_focus() {
+                painter.rect_filled(rect.shrink(1.), 2, p.edge);
+            }
+            response
+        };
+        let new_pattern = action(0., "New pattern", free.is_some());
+        let center = new_pattern.rect.center();
+        let stroke = (1.5, if new_pattern.enabled() { p.fg } else { p.muted });
+        painter.hline(center.x - 5.0..=center.x + 5., center.y, stroke);
+        painter.vline(center.x, center.y - 5.0..=center.y + 5., stroke);
         if new_pattern.on_hover_text("New pattern").clicked()
             && let Some(index) = free
         {
@@ -331,17 +372,22 @@ impl Panel {
             bank[next].name = format!("Pattern {:02}", next + 1);
             self.rename = Some(next);
         }
-        if button(&mut actions, area(x + 420., 67.), "Rename", false, p).clicked() {
+        let pencil = action(1., "Rename pattern", true).on_hover_text("Rename pattern");
+        let ink = if locked { p.muted } else { p.fg };
+        let c = pencil.rect.center();
+        let outline = [(-6., 6.), (-5., 2.5), (3.5, -6.), (6., -3.5), (-2.5, 5.)];
+        painter.add(egui::Shape::closed_line(
+            outline.map(|(x, y)| c + vec2(x, y)).to_vec(),
+            (1.3, ink),
+        ));
+        painter.line_segment([c + vec2(1.5, -4.), c + vec2(4., -1.5)], (1.3, ink));
+        if pencil.clicked() {
             self.rename = Some(slot);
         }
-        let menu = button(&mut actions, area(x + 495., 32.), "", false, p)
-            .accessible_name("Pattern actions");
+        let menu = action(2., "Pattern actions", true);
         for dx in [-5., 0., 5.] {
-            ui.painter().circle_filled(
-                menu.rect.center() + vec2(dx, 0.),
-                1.5,
-                if locked { p.muted } else { p.fg },
-            );
+            ui.painter()
+                .circle_filled(menu.rect.center() + vec2(dx, 0.), 1.5, ink);
         }
         egui::Popup::menu(&menu).show(|ui| {
             if locked {
@@ -356,7 +402,9 @@ impl Panel {
                 next = index;
                 bank[next] = Pattern {
                     name: format!("{} copy", bank[slot].name),
+                    language: bank[slot].language,
                     source: bank[slot].source.clone(),
+                    playing_language: bank[slot].playing_language,
                     playing: Arc::clone(&bank[slot].playing),
                 };
                 ui.close();
@@ -377,6 +425,27 @@ impl Panel {
                 &self.controls.pattern,
                 next as i32 + 1,
             );
+        }
+        let editing = self.preferences.is_none() && !self.samples;
+        let code = button(ui, area(right - 241., 42.), "", editing, p)
+            .accessible_name("Code editor")
+            .on_hover_text("Return to code");
+        let center = code.rect.center();
+        let stroke = (1.5, if editing { p.bg } else { p.fg });
+        for side in [-1., 1.] {
+            let tip = center + vec2(side * 10., 0.);
+            for dy in [-4., 4.] {
+                let end = center + vec2(side * 5.5, dy);
+                ui.painter().line_segment([end, tip], stroke);
+            }
+        }
+        let slash = vec2(2., -6.);
+        ui.painter()
+            .line_segment([center - slash, center + slash], stroke);
+        if code.clicked() {
+            self.preferences = None;
+            self.samples = false;
+            self.code.request_focus();
         }
         if button(
             ui,
@@ -415,34 +484,50 @@ impl Panel {
         locked: bool,
     ) {
         let slot = self.controls.slot();
-        let mut bank = self.controls.bank.lock().expect("patterns");
+        let mut bank = self.controls.bank.slots();
         let pattern = &mut bank[slot];
         let report = self.monitor.report.lock().expect("report");
         let mut rect = ui.max_rect();
         let feedback = &report.slots[slot];
-        let line = rect.top() + 26.;
-        strip::orbits(
-            &mut child(ui, rect.with_max_y(line)),
+        let line = rect.bottom() - 26.;
+        if strip::orbits(
+            &mut child(ui, rect.with_min_y(line)),
             p,
             &self.monitor,
-            &feedback.orbits,
+            &feedback.routes.orbits,
             &mut self.orbits,
-        );
-        rect.set_top(line);
+        ) {
+            rect.set_bottom(line);
+        }
         if self.samples {
-            let split = rect.right() - 226.;
-            preferences::samples(
+            let split = rect.right() - 294.;
+            self.browser.show(
                 &mut child(ui, rect.with_min_x(split)),
                 p,
-                &mut self.search,
-                &report.sounds,
-                (!locked).then_some(&mut pattern.source),
+                &report,
+                &self.monitor,
+                pattern.language,
+                (!locked && pattern.language != Language::SuperCollider)
+                    .then_some(&mut pattern.source),
             );
             rect.set_right(split - 1.);
         }
-        let checked = *feedback.checked == pattern.source;
         let status = rect.bottom() - 32.;
+        let footer = rect.with_min_y(status);
+        let right = rect.right()
+            - if locked {
+                42.
+            } else if settings.vim {
+                94.
+            } else {
+                14.
+            };
+        let selector =
+            Rect::from_center_size(pos2(right - 62., footer.center().y), vec2(124., 24.));
+        language_menu(ui, selector, slot, &mut pattern.language, locked, p);
+        let checked = feedback.checked.matches(pattern);
         let decor = Decor {
+            language: pattern.language,
             events: if running && checked && feedback.error.is_none() {
                 &feedback.highlights
             } else {
@@ -479,7 +564,7 @@ impl Panel {
         let (color, text) = if let Some(error) = &report.failure {
             (p.red, error.as_str())
         } else if !checked || (changed && !locked) {
-            (p.muted, "Checking…")
+            (p.muted, "")
         } else if let Some(request) = request {
             prompt = if feedback.requests.len() > 1 {
                 format!("{} permissions requested", feedback.requests.len())
@@ -502,7 +587,6 @@ impl Panel {
         } else {
             (p.green, "Ready")
         };
-        let footer = rect.with_min_y(status);
         let y = footer.center().y;
         let painter = ui.painter();
         painter.hline(footer.x_range(), status, (1., p.edge));
@@ -548,16 +632,9 @@ impl Panel {
                 p.accent,
             );
         }
-        let mut label = footer.with_min_x(rect.left() + 30.).with_max_x(
-            rect.right()
-                - if locked {
-                    42.
-                } else if settings.vim {
-                    110.
-                } else {
-                    14.
-                },
-        );
+        let mut label = footer
+            .with_min_x(rect.left() + 30.)
+            .with_max_x(selector.left() - 8.);
         if let Some(request) = request {
             let review = feedback.requests.len() > 1
                 || text.chars().count() as f32 * 8. > label.width() - 102.;
@@ -585,6 +662,9 @@ impl Panel {
                 return;
             }
         }
+        if text.is_empty() {
+            return;
+        }
         let message =
             RichText::new(text)
                 .size(13.)
@@ -593,6 +673,47 @@ impl Panel {
             ui.add(Label::new(message).truncate()).on_hover_text(text);
         });
     }
+}
+
+fn language_menu(
+    ui: &mut Ui,
+    rect: Rect,
+    slot: usize,
+    language: &mut Language,
+    locked: bool,
+    p: Palette,
+) {
+    let mut select = child(ui, rect);
+    select.spacing_mut().interact_size.y = rect.height();
+    if locked {
+        select.disable();
+    }
+    ComboBox::from_id_salt(("language", slot))
+        .width(rect.width())
+        .selected_text(RichText::new(language.label()).size(13.).color(if locked {
+            p.muted
+        } else {
+            p.fg
+        }))
+        .show_ui(&mut select, |ui| {
+            if locked {
+                ui.close();
+                return;
+            }
+            for choice in Language::ALL {
+                if ui
+                    .selectable_value(language, choice, choice.label())
+                    .clicked()
+                {
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .accessible_name("Pattern language")
+        .on_hover_ui(|ui| {
+            ui.label(format!("Pattern language (.{})", language.extension()));
+        });
 }
 
 fn title(slot: usize, pattern: &Pattern) -> String {

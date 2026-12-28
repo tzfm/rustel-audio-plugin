@@ -4,8 +4,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
-use nice_plug::prelude::*;
-use rustel_engine::audio::MAX_ORBITS;
+use nice_plug::{params::persist::PersistentField, prelude::*};
+use rustel_engine::{audio::MAX_ORBITS, transpiler::Language};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const SLOTS: usize = 16;
@@ -13,9 +13,90 @@ pub(crate) const SLOTS: usize = 16;
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Pattern {
     pub name: String,
+    #[serde(default, with = "language")]
+    pub language: Language,
     pub source: String,
     // A saved draft may be invalid. Keep the sound the host last played.
+    #[serde(default, with = "language")]
+    pub playing_language: Language,
     pub playing: Arc<str>,
+}
+
+mod language {
+    use super::Language;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(language: &Language, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(language.extension())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Language, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(D::Error::custom)
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Score {
+    pub language: Language,
+    pub text: Arc<str>,
+}
+
+impl Score {
+    pub fn edited(pattern: &Pattern) -> Self {
+        Self {
+            language: pattern.language,
+            text: Arc::from(pattern.source.as_str()),
+        }
+    }
+
+    pub fn playing(pattern: &Pattern) -> Self {
+        Self {
+            language: pattern.playing_language,
+            text: Arc::clone(&pattern.playing),
+        }
+    }
+
+    pub fn matches(&self, pattern: &Pattern) -> bool {
+        self.language == pattern.language && *self.text == pattern.source
+    }
+}
+
+type Slots = [Pattern; SLOTS];
+
+#[derive(Default)]
+pub(super) struct Bank {
+    slots: Mutex<Slots>,
+    pub active: AtomicBool,
+    pub revision: AtomicU64,
+    pub prepared: AtomicU64,
+}
+
+impl Bank {
+    pub fn slots(&self) -> std::sync::MutexGuard<'_, Slots> {
+        self.slots.lock().expect("patterns")
+    }
+}
+
+impl PersistentField<'_, Slots> for Bank {
+    fn set(&self, slots: Slots) {
+        *self.slots() = slots;
+        let revision = self.revision.fetch_add(1, Ordering::Release) + 1;
+        // Offline hosts can start bouncing immediately after restoring an active instance.
+        if self.active.load(Ordering::Acquire) {
+            let start = std::time::Instant::now();
+            while self.prepared.load(Ordering::Acquire) < revision
+                && start.elapsed() < std::time::Duration::from_secs(1)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
+    fn map<F: Fn(&Slots) -> R, R>(&self, f: F) -> R {
+        f(&self.slots())
+    }
 }
 
 #[derive(Params)]
@@ -30,8 +111,16 @@ pub(crate) struct Controls {
     pub gain: FloatParam,
     #[id = "bypass"]
     pub bypass: BoolParam,
+    #[id = "keys"]
+    pub keys: IntParam,
     #[persist = "patterns"]
-    pub bank: Mutex<[Pattern; SLOTS]>,
+    pub bank: Bank,
+    #[persist = "hydra-open"]
+    pub hydra_open: AtomicBool,
+    #[persist = "hydra-pinned"]
+    pub hydra_pinned: AtomicBool,
+    #[persist = "hydra-size"]
+    pub hydra_size: AtomicU64,
 }
 
 impl Default for Controls {
@@ -47,8 +136,12 @@ $: s("bd ~ bd ~").gain(0.65)"#;
             name: "First light".into(),
             source: first.into(),
             playing: first.into(),
+            ..Pattern::default()
         };
         Self {
+            hydra_open: AtomicBool::new(true),
+            hydra_pinned: AtomicBool::new(false),
+            hydra_size: AtomicU64::new((640 << 32) | 360),
             pattern: IntParam::new(
                 "Pattern",
                 1,
@@ -73,8 +166,28 @@ $: s("bd ~ bd ~").gain(0.65)"#;
                 .with_unit(" dB")
                 .with_smoother(SmoothingStyle::Linear(12.)),
             bypass: BoolParam::new("Bypass", false).make_bypass(),
-            bank: Mutex::new(bank),
+            keys: IntParam::new(
+                "MIDI input",
+                -1,
+                IntRange::Linear {
+                    min: -2,
+                    max: MAX_ORBITS as i32 - 1,
+                },
+            )
+            .with_value_to_string(Arc::new(input_name)),
+            bank: Bank {
+                slots: Mutex::new(bank),
+                ..Bank::default()
+            },
         }
+    }
+}
+
+pub(super) fn input_name(value: i32) -> String {
+    match value {
+        -2 => "Off".into(),
+        -1 => "Auto".into(),
+        orbit => format!("Orbit {orbit}"),
     }
 }
 
@@ -92,8 +205,8 @@ pub(crate) struct Highlight {
 #[derive(Default)]
 pub(crate) struct Feedback {
     pub requests: Vec<crate::settings::Permission>,
-    pub orbits: [bool; MAX_ORBITS],
-    pub checked: Arc<str>,
+    pub routes: Arc<Routes>,
+    pub checked: Score,
     pub error: Option<String>,
     pub loading: bool,
     pub range: Option<Range<usize>>,
@@ -101,27 +214,75 @@ pub(crate) struct Feedback {
 }
 
 #[derive(Default)]
+pub(super) struct Routes {
+    pub orbits: [Option<String>; MAX_ORBITS],
+    pub channels: [Option<String>; 16],
+    pub keys: [Option<usize>; MAX_ORBITS],
+    pub preferred: Option<usize>,
+}
+
+impl Routes {
+    pub fn input(&self, setting: i32) -> Option<usize> {
+        match setting {
+            -1 => self.preferred,
+            orbit if orbit >= 0 && self.keys.get(orbit as usize)?.is_some() => Some(orbit as usize),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Report {
     pub slots: [Feedback; SLOTS],
-    pub sounds: Vec<(String, usize)>,
+    pub sounds: Vec<crate::catalog::Section>,
     pub failure: Option<String>,
+    pub preview_error: Option<(u64, String)>,
 }
 
 #[derive(Default)]
 pub(crate) struct Monitor {
+    pub visuals: crate::visuals::Visuals,
+    pub preview: crate::preview::Preview,
+    pub last_key: AtomicU32,
     pub report: Mutex<Report>,
     pub running: AtomicBool,
     pub cycle: AtomicU64,
     pub bpm: AtomicU64,
     pub peaks: [AtomicU32; 2],
     pub orbits: [AtomicU32; MAX_ORBITS],
+    pub inputs: [[AtomicU32; 2]; crate::TRACK_PAIRS],
+    pub detected: AtomicU64,
+    input_revision: AtomicU64,
 }
 
 impl Monitor {
     pub fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
-        for peak in self.peaks.iter().chain(&self.orbits) {
+        for peak in self
+            .peaks
+            .iter()
+            .chain(&self.orbits)
+            .chain(self.inputs.iter().flatten())
+        {
             peak.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub fn input_peaks(&self, revision: u64, peaks: &[f32; crate::TRACK_CHANNELS]) {
+        let mut detected = 0;
+        for (i, (meter, &peak)) in self.inputs.iter().flatten().zip(peaks).enumerate() {
+            if peak > 0. {
+                meter.fetch_max(peak.to_bits(), Ordering::Relaxed);
+            }
+            if peak > 1e-5 {
+                detected |= 1 << i;
+            }
+        }
+        if self.input_revision.load(Ordering::Relaxed) != revision {
+            self.input_revision.store(revision, Ordering::Relaxed);
+            self.detected.store(detected, Ordering::Relaxed);
+        } else if detected != 0 {
+            self.detected.fetch_or(detected, Ordering::Relaxed);
         }
     }
 
