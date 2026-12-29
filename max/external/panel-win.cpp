@@ -67,6 +67,8 @@ struct Panel {
     long slot = 0, choose = 0;
     bool toggle = false, dirty = false, composing = false, internal = false;
     bool stale = false, repaint = true;
+    unsigned polling = 0;
+    bool disposed = false;
     ULONGLONG changed = 0;
     std::wstring text;
     std::vector<long> lines;
@@ -87,9 +89,34 @@ struct Panel {
     int px(int units) const { return MulDiv(units, dpi, 96); }
     HWND item(int id) const { return GetDlgItem(window, id); }
     bool visible() const { return window && IsWindowVisible(window); }
+    void label(int id, const wchar_t *value) {
+        wchar_t old[512]{};
+        GetWindowTextW(item(id), old, 512);
+        if (wcscmp(old, value)) SetWindowTextW(item(id), value);
+    }
+    void listen() {
+        if (!IsWindowEnabled(item(Play))) return;
+        changed = 0;
+        toggle = true;
+    }
+    void preview(const report &info) {
+        HWND button = item(Play);
+        bool enabled = !info.host_running;
+        // Live can start between a click and the next Max poll.
+        if (!enabled) toggle = false;
+        if (bool(IsWindowEnabled(button)) != enabled) EnableWindow(button, enabled);
+        label(Play, !enabled ? L"Play" : info.previewing ? L"Stop" : info.tailing ? L"Cut" : L"Play");
+    }
     void close() {
+        // A queued choose would reopen this instance on the next poll.
+        choose = 0;
+        toggle = false;
         changed = 0;
         ShowWindow(window, SW_HIDE);
+    }
+    void dispose() {
+        disposed = true;
+        if (!polling) delete this;
     }
     void invalidateGutter() {
         RECT r;
@@ -104,7 +131,7 @@ struct Panel {
     void scale(int delta);
     void paint();
     void load(long index, const char *source, long caret);
-    void read();
+    bool read();
     void tokenize();
     void paintEvents(const report &info, int count);
     void update(long active, const report &info);
@@ -262,31 +289,46 @@ void Panel::paint() {
 
 // RichEdit stores a single CR per paragraph, so LF source offsets stay
 // valid in the control. WM_GETTEXT would expand each CR to CRLF.
-void Panel::read() {
-    if (!stale || composing) return;
+bool Panel::read() {
+    if (composing) return false;
+    if (!stale) return true;
     GETTEXTLENGTHEX length{GTL_NUMCHARS | GTL_PRECISE, 1200};
     LRESULT n = SendMessageW(score, EM_GETTEXTLENGTHEX, WPARAM(&length), 0);
-    if (n < 0) return;
+    if (n < 0) return false;
     std::wstring value(size_t(n) + 1, 0);
-    GETTEXTEX req{DWORD(value.size() * sizeof(wchar_t)), GT_DEFAULT, 1200, nullptr, nullptr};
-    value.resize(size_t(SendMessageW(score, EM_GETTEXTEX, WPARAM(&req), LPARAM(value.data()))));
+    GETTEXTEX req{DWORD(value.size() * sizeof(wchar_t)), GT_RAWTEXT, 1200, nullptr, nullptr};
+    LRESULT copied = SendMessageW(score, EM_GETTEXTEX, WPARAM(&req), LPARAM(value.data()));
+    if (copied != n) return false; // Keep dirty and retry instead of committing a partial buffer.
+    value.resize(size_t(copied));
     std::replace(value.begin(), value.end(), L'\r', L'\n');
     text.swap(value);
     stale = false;
     repaint = true;
+    return true;
 }
 
 void Panel::load(long index, const char *source, long caret) {
-    read();
+    if (!read() || dirty) return;
     std::wstring next = source ? wide(source) : text;
+    if (source && *source && next.empty()) return; // Invalid UTF-8 must not clear the score.
+    if (next.find(L'\r') != std::wstring::npos) {
+        size_t dest = 0;
+        for (size_t i = 0; i < next.size(); ++i) {
+            wchar_t c = next[i];
+            if (c == L'\r' && next[i+1] == L'\n') ++i;
+            next[dest++] = c == L'\r' ? L'\n' : c;
+        }
+        next.resize(dest);
+    }
     if (index != slot || text != next) {
+        internal = true;
+        BOOL loaded = SetWindowTextW(score, next.c_str());
+        internal = false;
+        if (!loaded) return;
         slot = index;
         text = std::move(next);
-        internal = true;
         SendMessageW(item(Patterns), CB_SETCURSEL, slot - 1, 0);
-        SetWindowTextW(score, text.c_str());
         SendMessageW(score, EM_EMPTYUNDOBUFFER, 0, 0);
-        internal = stale = dirty = false;
         repaint = true;
         if (caret < 0) caret = 0;
     }
@@ -392,16 +434,10 @@ void Panel::paintEvents(const report &info, int count) {
 }
 
 void Panel::update(long active, const report &info) {
-    auto label = [&](int id, const wchar_t *value) {
-        wchar_t old[512];
-        GetWindowTextW(item(id), old, 512);
-        if (wcscmp(old, value)) SetWindowTextW(item(id), value);
-    };
     wchar_t buf[128];
     const wchar_t *mode = info.host_running ? L"Live" : info.previewing ? L"Preview" : L"Stopped";
     swprintf_s(buf, L"%ls   ·   %.1f BPM", mode, info.tempo);
     label(Tempo, buf);
-    label(Play, info.running ? L"Stop" : !info.host_running && info.tailing ? L"Cut" : L"Play");
     if (slot != active) {
         swprintf_s(buf, L"Editing pattern %ld   ·   Device on pattern %ld", slot, active);
         label(Status, buf);
@@ -428,7 +464,7 @@ LRESULT CALLBACK Panel::editProc(HWND hwnd, UINT msg, WPARAM key, LPARAM lp, UIN
         if (p.composing) break;
         if (key == VK_ESCAPE || (ctrl && key == 'W')) { p.close(); return 0; }
         if (ctrl) {
-            if (key == VK_RETURN) { p.changed = 0; p.toggle = true; return 0; }
+            if (key == VK_RETURN) { p.listen(); return 0; }
             if (key == VK_OEM_MINUS || key == VK_SUBTRACT) { p.scale(-1); return 0; }
             if (key == VK_OEM_PLUS || key == VK_ADD) { p.scale(1); return 0; }
             if (key == 'S') p.changed = 0;
@@ -460,7 +496,7 @@ LRESULT CALLBACK Panel::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         p->window = nullptr;
         break;
-    case Dispose: delete p; return 0;
+    case Dispose: p->dispose(); return 0;
     case WM_CLOSE: p->close(); return 0;
     case WM_ACTIVATE:
         if (LOWORD(wp) == WA_INACTIVE) p->changed = 0;
@@ -505,7 +541,8 @@ LRESULT CALLBACK Panel::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         GetWindowTextW(draw.hwndItem, title, 32);
         FillRect(draw.hDC, &draw.rcItem, p->header);
         SetBkMode(draw.hDC, TRANSPARENT);
-        SetTextColor(draw.hDC, draw.itemState & ODS_SELECTED ? p->highlight : p->fg);
+        SetTextColor(draw.hDC, draw.itemState & ODS_DISABLED ? p->dim :
+                               draw.itemState & ODS_SELECTED ? p->highlight : p->fg);
         DrawTextW(draw.hDC, title, -1, &draw.rcItem, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
         return TRUE;
     }
@@ -523,7 +560,7 @@ LRESULT CALLBACK Panel::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (code == BN_CLICKED && id >= Play && id <= Collapse) {
             if (id == Collapse) p->close();
             else {
-                if (id == Play) { p->changed = 0; p->toggle = true; }
+                if (id == Play) p->listen();
                 else p->scale(id == Smaller ? -1 : 1);
                 SetFocus(p->score);
             }
@@ -537,15 +574,25 @@ LRESULT CALLBACK Panel::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 BOOL CALLBACK closeSibling(HWND other, LPARAM data) {
     auto *p = reinterpret_cast<Panel *>(data);
     if (other != p->window && GetWindow(other, GW_OWNER) == p->host &&
-        GetClassLongPtrW(other, GCLP_WNDPROC) == ULONG_PTR(Panel::wndProc))
+        GetClassLongPtrW(other, GCW_ATOM) == GetClassLongPtrW(p->window, GCW_ATOM) &&
+        GetWindowLongPtrW(other, GWLP_HINSTANCE) == LONG_PTR(module))
         SendMessageW(other, WM_CLOSE, 0, 0);
     return TRUE;
 }
 
 Panel *local(void *editor) {
     auto *p = static_cast<Panel *>(editor);
-    return p && p->thread == GetCurrentThreadId() ? p : nullptr;
+    return p && p->thread == GetCurrentThreadId() && !p->disposed ? p : nullptr;
 }
+
+// A synchronous Max outlet can re-enter editor_open or remove the device.
+// Delay destruction until the outermost poll returns, and stop sending
+// messages as soon as the owner is gone.
+struct Poll {
+    Panel *p;
+    explicit Poll(Panel *panel) : p(panel) { ++p->polling; }
+    ~Poll() { if (!--p->polling && p->disposed) delete p; }
+};
 } // namespace
 
 void *editor_open(void *editor, long slot, long caret, double rgb[9], const char *source, double y) {
@@ -578,7 +625,7 @@ void *editor_open(void *editor, long slot, long caret, double rgb[9], const char
         ShowWindow(p->window, SW_SHOW);
         SetFocus(p->score);
         if (fresh) {
-            delete local(editor);
+            if (auto *old = local(editor)) old->dispose();
             fresh.release();
         }
         return p;
@@ -594,32 +641,40 @@ void editor_sync(void *editor, long slot, const char *source) {
 int editor_poll(void *editor, long slot, const report *info, void *owner, editor_event send) {
     auto *p = local(editor);
     if (!p || !p->window) return 0;
+    Poll hold(p);
     int edited = 0;
     try {
-        p->read();
-        if (p->dirty && !p->composing &&
-            (!info || !p->changed || GetTickCount64() - p->changed >= 180)) {
+        if (info) p->preview(*info);
+        if (!p->read()) return 0;
+        if (p->dirty &&
+            (!info || !p->changed || GetTickCount64() - p->changed >= EDIT_IDLE_MS)) {
             auto text = utf8(p->text);
             p->dirty = false;
             edited = slot == p->slot;
             send(owner, "edited", p->slot, text.c_str());
         }
-        if (!info) return edited;
+        if (!info || p->disposed) return edited;
         if (p->choose) {
             long next = p->choose;
             p->choose = 0;
             send(owner, "choose", next, nullptr);
+            if (p->disposed) return edited;
         }
         if (p->toggle) {
             p->toggle = false;
             send(owner, "toggle", 0, nullptr);
         }
-        if (p->visible()) {
+        if (!p->disposed && p->visible()) {
             p->layout();
             p->update(slot, *info);
         }
     } catch (...) {}
     return edited;
+}
+
+int editor_pending(void *editor, long slot) {
+    auto *p = local(editor);
+    return p && p->slot == slot && (p->dirty || p->composing);
 }
 
 int editor_visible(void *editor) {
@@ -635,6 +690,6 @@ void editor_close(void *editor) {
 void editor_free(void *editor) {
     auto *p = static_cast<Panel *>(editor);
     if (!p) return;
-    if (!p->window || local(p)) delete p;
+    if (!p->window || local(p)) p->dispose();
     else PostMessageW(p->window, Dispose, 0, 0);
 }

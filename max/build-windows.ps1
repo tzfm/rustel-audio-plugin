@@ -59,12 +59,11 @@ $stage = Join-Path $out ([guid]::NewGuid().ToString())
 $project = "$stage/rustel Live Project"
 $zip = Join-Path $PWD "$out/rustel-Live-windows-x64.zip"
 try {
-    New-Item -ItemType Directory "$project/Ableton Project Info", "$project/Notices" | Out-Null
+    New-Item -ItemType Directory "$project/Ableton Project Info" | Out-Null
     node max/device/build.mjs "$project/Devices" windows-x64
     Copy-Item $lib "$project/Devices/rustel.player~.mxe64"
     Copy-Item 'max/example/rustel Example.als', 'max/INSTALL.md' $project
-    Copy-Item LICENSE, .rustel/NOTICE.md, licenses/nice-plug.txt "$project/Notices"
-    Copy-Item target/max-sdk-base/LICENSE.md "$project/Notices/max-sdk-license.md"
+    node max/notices.mjs $project
     [IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path $stage).Path, "$stage.zip")
     Move-Item -Force "$stage.zip" $zip
 } finally {

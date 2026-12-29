@@ -112,6 +112,8 @@ extern "C" fn rustel_code(bank: &Arc<Bank>, index: c_long, text: *const c_char) 
 
 #[unsafe(no_mangle)]
 extern "C" fn rustel_report(bank: &Arc<Bank>, index: c_long, out: &mut Report) {
+    out.count = 0;
+    out.error[0] = 0;
     let monitor = &bank.monitor;
     let cycle = monitor.position();
     out.beat = cycle * 4.;
@@ -126,7 +128,13 @@ extern "C" fn rustel_report(bank: &Arc<Bank>, index: c_long, out: &mut Report) {
     let Ok(report) = monitor.report.try_lock() else {
         return;
     };
-    let feedback = &report.slots[slot(index)];
+    let index = slot(index);
+    let feedback = &report.slots[index];
+    // The compiler is asynchronous. Don't flash a previous draft's errors
+    // or highlight byte offsets from the old source after an edit.
+    if report.failure.is_none() && !feedback.checked.matches(&bank.params.bank.slots()[index]) {
+        return;
+    }
     if let Some(message) = report.failure.as_ref().or(feedback.error.as_ref()) {
         let len = message.floor_char_boundary(out.error.len() - 1);
         out.error[..len].copy_from_slice(&message.as_bytes()[..len]);
@@ -150,6 +158,11 @@ extern "C" fn rustel_report(bank: &Arc<Bank>, index: c_long, out: &mut Report) {
 // vector so that a simultaneous host start always wins.
 #[unsafe(no_mangle)]
 extern "C" fn rustel_preview(bank: &Arc<Bank>, start: i32) {
+    // Ignore a click during host playback even when the *next* vector is
+    // already stopped. The callback also checks for a simultaneous start.
+    if bank.monitor.host_active() {
+        return;
+    }
     bank.preview
         .store(if start != 0 { 1 } else { -1 }, Ordering::Relaxed);
 }
@@ -573,6 +586,8 @@ extern "C" fn rustel_render(
 ) -> i32 {
     let n = frames as usize;
     if audio.failed
+        || phase.is_null()
+        || outputs.is_null()
         || n == 0
         || n > audio.ports.capacity
         || !(2..=(MAX_ORBITS as c_long + 1) * 2).contains(&channels)

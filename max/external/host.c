@@ -144,8 +144,13 @@ static void control(instrument *x, t_symbol *selector, long argc, t_atom *argv) 
 
 static void poll(instrument *x) {
     report info = {0};
-    rustel_report(x->bank, x->pattern, &info);
-    editor_poll(x->editor, x->pattern, &info, x, editor_send);
+    const long slot = x->pattern;
+    rustel_report(x->bank, slot, &info);
+    // Feedback still belongs to the old source until the editor flushes.
+    if (editor_pending(x->editor, slot)) {
+        info.error[0] = 0;
+        info.count = 0;
+    }
     t_atom a[128];
     atom_setlong(a, info.running);
     atom_setfloat(a + 1, info.beat);
@@ -165,6 +170,9 @@ static void poll(instrument *x) {
         atom_setsym(a, gensym(info.error));
         outlet_anything(x->status_out, gensym("error"), 1, a);
     }
+    // The panel may synchronously send a toggle or change slots. Deliver
+    // the current transport and the original slot's highlights first.
+    editor_poll(x->editor, slot, &info, x, editor_send);
 }
 
 static void destroy(instrument *x) {

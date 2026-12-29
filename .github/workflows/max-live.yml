@@ -1,0 +1,51 @@
+name: Max for Live
+
+on:
+  pull_request:
+    paths:
+      - 'max/**'
+      - 'src/**'
+      - 'Cargo.*'
+      - 'build.rs'
+      - 'prepare.sh'
+      - 'rust-toolchain.toml'
+      - '*.patch'
+      - '.github/workflows/max-live.yml'
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  device:
+    name: Max for Live (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: windows-x64
+            archive: target/ableton-live/windows/rustel-Live-windows-x64.zip
+          - runner: macos-15
+            platform: macos-arm64
+            archive: target/ableton-live/rustel-Live-arm64.zip
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build and test the Windows device
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./max/build-windows.ps1
+      - name: Build and test the Mac device
+        if: runner.os == 'macOS'
+        run: sh max/build.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rustel-Live-${{ matrix.platform }}
+          path: ${{ matrix.archive }}
+          if-no-files-found: error

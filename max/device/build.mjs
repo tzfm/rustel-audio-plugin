@@ -91,8 +91,10 @@ wire('poll','player');
 const width = 666;
 const toggle = {parameter_type:2,parameter_enum:['Off','On'],parameter_mmax:1};
 const playRect = [544,39,54,19];
-const transport = {annotation:'Play or stop rustel. With Live stopped, preview starts at beat one.',text:'Play',texton:'Stop',mode:1};
-param('play','Play','live.text',playRect,1,toggle,{...transport,hidden:1});
+// Keep the original automation parameter and its outlet in existing Sets.
+param('play','Play','live.text',playRect,1,toggle,{
+    text:'Play',texton:'Stop',mode:1,hidden:1,annotation:'Enable pattern playback on the Live timeline.'
+});
 param('output','Output','live.dial',[602,69,58,58],-6,{parameter_unitstyle:4,parameter_mmin:-60,parameter_mmax:6});
 param('tail','Tail','live.dial',[542,69,58,58],100,{parameter_unitstyle:2,parameter_mmin:0,parameter_mmax:8001,parameter_exponent:2});
 param('sync','Sync','live.text',[604,39,54,19],1,toggle,{text:'Sync',texton:'Sync',mode:1});
@@ -103,24 +105,17 @@ param('route','Route','live.menu',[544,139,114,18],0,{parameter_type:2,parameter
     {numoutlets:3,outlettype:['','','float']});
 ['play','output','tail','sync','pattern','route'].forEach((id,i)=>input(id,id,18+115*i,180));
 
-// Audition while stopped without writing to the Play automation lane.
-box('preview','live.text',[544,625,54,19],['int',''],{
-    ...transport,varname:'preview',parameter_enable:0
+// The preview button reflects the engine, including keyboard and panel
+// actions. Its click never writes to the Play automation lane.
+box('preview','v8ui',[544,625,54,19],['bang'],{
+    filename:'rustel.preview.js', textfile:{filename:'rustel.preview.js',flags:0,embed:0,autowatch:1},
+    varname:'preview',parameter_enable:0,border:0,
+    annotation:'Preview from the beginning while Live is stopped. Stop again to cut the tail.'
 },playRect);
-// The engine owns audition state, including keyboard and panel actions.
-// A click requests one toggle regardless of the button's cached value.
 box('audition','message',[705,210,94,22],[''],{text:'report toggle',numinlets:2});
 wire('preview','audition');
 wire('audition','display');
 
-// The text editor is in front of the highlighted score only while editing.
-// The pattr blob is per instance and belongs to the Set.
-box('editor','textedit',[22,650,526,88],['','int','',''],{
-    varname:'editor', hidden:1, outputmode:1, nosymquotes:1, keymode:0, tabmode:1,
-    bangmode:0, fontname:'Menlo', fontsize:13.0, border:1, parameter_enable:0,
-    saved_attribute_attributes:{bgcolor:{expression:'themecolor.live_lcd_bg'},
-        textcolor:{expression:'themecolor.live_lcd_control_fg_alt'}}
-},[9,36,526,88]);
 box('display','v8ui',[22,424,532,156],['',''],{
     filename:'rustel.score.js', textfile:{filename:'rustel.score.js',flags:0,embed:0,autowatch:1},
     varname:'display',parameter_enable:0,border:0,
@@ -139,7 +134,7 @@ wire('init','display',1);
 wire('to-pattern','display');
 wire('player','report',signals.length);
 wire('report','display');
-wire('editor','display');
+wire('report','preview');
 wire('display','player');
 wire('display','scores',1);
 wire('scores','read');
@@ -150,7 +145,11 @@ const patcher = {
     classnamespace:'box', rect:[60,60,1030,780], openrect:[0,0,width,169],
     openinpresentation:1, devicewidth:width, default_fontsize:11.0, default_fontname:'Arial',
     title:'rustel', description:'A pattern instrument synchronized to Live.', tags:'instrument',
-    boxes, lines, parameters, dependency_cache:[players[platform],{name:'rustel.score.js',type:'TEXT',implicit:1}],
+    boxes, lines, parameters, dependency_cache:[
+        players[platform],
+        {name:'rustel.score.js',type:'TEXT',implicit:1},
+        {name:'rustel.preview.js',type:'TEXT',implicit:1}
+    ],
     latency:0, project:{version:1, autoorganize:1, hideprojectwindow:1, showdependencies:1,
         autolocalize:0, contents:{patchers:{}}, layout:{}, searchpath:{}, amxdtype:1768515945,
         readonly:0, devpathtype:0,devpath:'.'}, autosave:0
@@ -159,14 +158,16 @@ const patch = Buffer.from(JSON.stringify({patcher},null,2)+'\n\0');
 const header = Buffer.alloc(32);
 header.write('ampf'); header.writeUInt32LE(4,4); header.write('iiiimeta',8);
 header.writeUInt32LE(4,16); header.write('ptch',24); header.writeUInt32LE(patch.length,28);
-mkdirSync(output,{recursive:true});
-writeFileSync(resolve(output,'rustel.amxd'),Buffer.concat([header,patch]));
-
 // Use the exact artwork and the synchronously prepared sound from the engine.
 const read = path => readFileSync(new URL(path,import.meta.url),'utf8');
 const logo = [...read('../../src/editor/logo.rs').matchAll(/b"([.BS#]{80})"/g)].map(m=>m[1]);
 const first = read('../external/live.rs').match(/const FIRST: &str = r#"(.*)"#;/)?.[1];
 if (logo.length !== 18 || !first) throw Error('Check the engine artwork and starter pattern');
-const ui = read('display.js').replace('/* LOGO */ null', JSON.stringify(logo))
-    .replace('/* FIRST */ null', JSON.stringify(first));
+const ui = read('display.js').replace('/* LOGO */ null', () => JSON.stringify(logo))
+    .replace('/* FIRST */ null', () => JSON.stringify(first));
+
+const preview = read('preview.js');
+mkdirSync(output,{recursive:true});
 writeFileSync(resolve(output,'rustel.score.js'),ui);
+writeFileSync(resolve(output,'rustel.preview.js'),preview);
+writeFileSync(resolve(output,'rustel.amxd'),Buffer.concat([header,patch]));

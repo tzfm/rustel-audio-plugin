@@ -1,4 +1,4 @@
-// Max 9 v8ui. Only the display and editing run here. Live's audio clock
+// Max 9 v8ui. The score and its saved bank live here. Live's audio clock
 // and parameter automation go straight to rustel.player~.
 inlets = 1;
 outlets = 2;
@@ -10,11 +10,13 @@ const logo = /* LOGO */ null;
 const first = /* FIRST */ null;
 const g = mgraphics;
 const owner = this.patcher;
-let bank = Array(16).fill("");
-bank[0] = first;
-bank[1] = '$: note("f2 ~ c3 eb3").s("sine").orbit(0).gain(.35)\n$: note("~ ab4 ~ g4").s("triangle").orbit(2)\n  .decay(.14).sustain(0).gain(.28)';
-bank[2] = 'note("d4 [f4 a4] ~ c5").s("sine")\n  .decay(.18).sustain(0).orbit(15).gain(.35)';
-let selected = 0, editing = -1, active = false, beat = 0, tempo = 0;
+const codeFont = max.os === "windows" ? "Consolas" : "Menlo";
+const defaults = Array(16).fill("");
+defaults[0] = first;
+defaults[1] = '$: note("f2 ~ c3 eb3").s("sine").orbit(0).gain(.35)\n$: note("~ ab4 ~ g4").s("triangle").orbit(2)\n  .decay(.14).sustain(0).gain(.28)';
+defaults[2] = 'note("d4 [f4 a4] ~ c5").s("sine")\n  .decay(.18).sustain(0).orbit(15).gain(.35)';
+let bank = defaults.slice();
+let selected = 0, active = false, beat = 0, tempo = 0;
 let expanded = false, hostRunning = false, previewing = false, tailing = false;
 let peaks = Array(16).fill(0), ranges = [], failure = "";
 const visible = 5, left = 33, cellWidth = 8, rowHeight = 17, trackY = 32;
@@ -48,27 +50,54 @@ function bang() {
     g.redraw();
 }
 
-function scores(value) {
-    if (typeof value !== "string" || !value.startsWith("v1_")) return;
+function readScores(value) {
+    // A new device's pattr value is 0. Live can recall it after an edit.
+    if (value === 0 || value === "0") return defaults.slice();
+    if (typeof value !== "string" || !value.startsWith("v1_")) return null;
+    let loaded;
     try {
-        const loaded = JSON.parse(decodeURIComponent(value.slice(3)));
-        if (!Array.isArray(loaded) || loaded.length !== 16 ||
-            !loaded.every(s => typeof s === "string")) throw Error("Invalid score data");
-        recallError = "";
-        bank = loaded;
-        bang();
+        loaded = JSON.parse(decodeURIComponent(value.slice(3)));
     } catch (_) {
-        recallError = "Could not read saved code";
+        return null;
     }
+    // Max symbols are NUL terminated. Validate every slot before sending any.
+    if (!Array.isArray(loaded) || loaded.length !== defaults.length ||
+        !loaded.every(s => typeof s === "string" && !s.includes("\0"))) return null;
+    return loaded;
 }
 
-function pattern(value) {
-    const next = Math.max(0, Math.min(15, Math.round(value) - 1));
-    if (selected === next) return;
-    selected = next;
+function scores(value) {
+    const loaded = readScores(value);
+    if (!loaded) {
+        recallError = "Could not read saved code";
+        g.redraw();
+        return;
+    }
+    recallError = "";
+    // live.thisdevice follows the initial pattr read with an explicit bang.
+    if (loaded.every((source, i) => source === bank[i])) {
+        g.redraw();
+        return;
+    }
+    if (loaded[selected] !== bank[selected]) resetView();
+    bank = loaded;
+    bang();
+}
+
+function resetView() {
     follow();
     topLine = 0;
     ranges = [];
+    failure = "";
+}
+
+function pattern(value) {
+    if (!Number.isFinite(value)) return;
+    // Match the integer slot conversion in the native control handler.
+    const next = Math.max(0, Math.min(bank.length - 1, Math.trunc(value) - 1));
+    if (selected === next) return;
+    selected = next;
+    resetView();
     g.redraw();
 }
 
@@ -76,13 +105,6 @@ function transport(playing, position, bpm, host, preview, tail, open) {
     expanded = !!open;
     const changed = !!host !== hostRunning;
     if (changed || !!playing !== active) follow();
-    if (changed) {
-        owner.getnamed("play").hidden = host ? 0 : 1;
-        owner.getnamed("preview").hidden = host ? 1 : 0;
-    }
-    // A second stop cuts the outgoing sound while it is still ringing.
-    if (changed || !!preview !== previewing || !!tail !== tailing)
-        owner.getnamed("preview").message("set", !host && (preview || tail) ? 1 : 0);
     hostRunning = !!host;
     previewing = !!preview;
     tailing = !!tail;
@@ -102,8 +124,7 @@ function report(kind, ...args) {
         transport(...args);
         failure = "";
     } else if (kind === "toggle") {
-        if (hostRunning) owner.getnamed("play").message("int", active ? 0 : 1);
-        else outlet(0, "preview", previewing || tailing ? 0 : 1);
+        if (!hostRunning) outlet(0, "preview", previewing || tailing ? 0 : 1);
     } else if (kind === "edited" || kind === "choose") {
         const slot = args[0];
         if (!Number.isInteger(slot) || slot < 1 || slot > bank.length) return;
@@ -121,21 +142,6 @@ function report(kind, ...args) {
         failure = String(args[0]);
         g.redraw();
     }
-}
-
-function finish() {
-    owner.getnamed("editor").hidden = 1;
-    editing = -1;
-    ranges = [];
-    g.redraw();
-}
-
-// textedit outputs a single symbol so quotes, commas and line breaks survive.
-function text(value) {
-    if (editing < 0) return;
-    const index = editing;
-    finish();
-    commit(index, value);
 }
 
 function commit(index, value) {
@@ -156,7 +162,7 @@ function scrollTo(row) {
 }
 
 function onwheel(x, y, scrollx, scrolly) {
-    if (editing >= 0 || !scrolly || scoreLines().length <= visible) return;
+    if (!scrolly || scoreLines().length <= visible) return;
     if (wheelRemainder * scrolly > 0) wheelRemainder = 0;
     wheelRemainder -= Math.max(-3, Math.min(3, scrolly));
     const rows = Math.trunc(wheelRemainder);
@@ -185,12 +191,8 @@ function insertion(x, y) {
 }
 
 function onclick(x, y) {
-    const editor = owner.getnamed("editor");
     grab = null;
-    if (editing >= 0) {
-        if (y < 30 && x > 476) editor.message("bang");
-        else if (y < 30 && x > 415) finish();
-    } else if (y >= 28 && y < 121) {
+    if (y >= 28 && y < 121) {
         if (x >= 515 && scoreLines().length > visible) {
             const bar = thumb();
             grab = y >= bar.y && y <= bar.y + bar.height ? y - bar.y : bar.height / 2;
@@ -198,16 +200,9 @@ function onclick(x, y) {
         } else expand(selected, insertion(x, y), y);
     } else if (y < 27 && x >= 406 && x < 454 && scoreLines().length > visible) {
         scrollTo(topLine + (x < 430 ? -visible : visible));
-    } else if (y < 27 && x < 100) {
+    } else if (y < 27 && x < 115) {
         if (expanded) outlet(0, "collapse");
         else expand(selected, -1, y);
-    } else if (y < 27 && x >= 460) {
-        outlet(0, "collapse");
-        editing = selected;
-        editor.hidden = 0;
-        editor.message("set", bank[selected]);
-        editor.message("select");
-        g.redraw();
     }
 }
 
@@ -265,8 +260,6 @@ function paint() {
     const dim = fg.slice(0, 3).concat(.63);
     const line = fg.slice(0, 3).concat(.18);
     fill(0, 0, 532, 156, bg);
-    // Live already supplies a device title. Keep the skull and give the
-    // editor its own disclosure control with a generous click target.
     g.set_source_rgba(expanded ? alt : dim);
     g.ellipse(7, 6, 15, 15);
     g.fill();
@@ -277,56 +270,47 @@ function paint() {
     g.line_to(18, expanded ? 12 : 15);
     g.stroke();
     for (let y = 0; y < logo.length; y++) {
-        for (let x = 0; x < 19; x++) {
+        for (let x = 0; x < logo[y].length; x++) {
             const pixel = logo[y][x];
             if (pixel !== ".") fill(x+29, y+5, 1, 1, pixel === "B" ? accent : fg);
         }
     }
-    label(55, 18, "Editor", expanded ? alt : fg, 12);
-    fill(101, 6, 1, 15, line);
-    label(114, 18, tempo ? tempo.toFixed(1) + " BPM" : "Waiting", dim);
+    fill(116, 6, 1, 15, line);
+    const cyan = bg[1] < .5 ? [ .25, .84, .93, 1 ] : [ .02, .39, .47, 1 ];
+    label(126, 18, "P" + String(selected + 1).padStart(2, "0"), cyan, 12, codeFont);
+    label(160, 18, tempo ? tempo.toFixed(1) + " BPM" : "Waiting", dim);
     for (let i = 0; i < 4; i++) {
-        fill(188 + i * 12, 12, 9, 4, active && (Math.floor(beat) % 4) === i ? accent : line);
+        fill(236 + i * 12, 12, 9, 4, active && (Math.floor(beat) % 4) === i ? accent : line);
     }
-    if (editing >= 0) {
-        label(248, 18, "Editing Pattern " + (editing + 1), alt);
-        label(428, 18, "Cancel", fg);
-        fill(477, 5, 47, 18, alt);
-        label(486, 18, "Apply", bg);
-    } else {
-        if (previewing) label(248, 18, "Preview", alt);
-        else if (tailing && !active) label(248, 18, "Tail", dim);
-        fill(460, 5, 65, 18, line);
-        label(468, 18, "Edit Inline", fg);
-    }
+    if (previewing) label(295, 18, "Preview", alt);
+    else if (tailing && !active) label(295, 18, "Tail", dim);
+    else if (hostRunning && !active) label(295, 18, "Play off", dim);
     fill(0, 27, 532, 1, line);
-    if (editing < 0) {
-        const lines = scoreLines();
-        if (lines.length > visible) {
-            if (ranges.length && !manualPage) {
-                const current = lines.findIndex(row => row.cells.some(cell => lit(cell[1])));
-                if (current >= 0 && current < topLine) topLine = current;
-                if (current >= topLine + visible) topLine = current - visible + 1;
-            }
-            label(414, 18, "↑", topLine > 0 ? fg : dim, 14);
-            label(438, 18, "↓", topLine + visible < lines.length ? fg : dim, 14);
-            const bar = thumb();
-            fill(519, trackY, 7, trackHeight, line);
-            fill(519, bar.y, 7, bar.height, manualPage ? alt : dim);
+    const lines = scoreLines();
+    if (lines.length > visible) {
+        if (ranges.length && !manualPage) {
+            const current = lines.findIndex(row => row.cells.some(cell => lit(cell[1])));
+            if (current >= 0 && current < topLine) topLine = current;
+            if (current >= topLine + visible) topLine = current - visible + 1;
         }
-        if (!bank[selected]) label(34, 51, "Click to write a pattern", dim, 13, "Menlo");
-        for (let i = 0; i < visible && i + topLine < lines.length; i++) {
-            const {number, cells} = lines[i + topLine];
-            const y = 45 + rowHeight * i;
-            if (number) label(25 - 6 * String(number).length, y, number, dim, 10, "Menlo");
-            const palette = [fg, dim, alt, accent];
-            for (let j = 0; j < cells.length; j++) {
-                const [ch, pos, , color] = cells[j];
-                const x = left + cellWidth*j;
-                const on = lit(pos);
-                if (on) fill(x, y-12, cellWidth, 16, alt);
-                label(x, y, ch, on ? bg : palette[color], 13, "Menlo");
-            }
+        label(414, 18, "↑", topLine > 0 ? fg : dim, 14);
+        label(438, 18, "↓", topLine + visible < lines.length ? fg : dim, 14);
+        const bar = thumb();
+        fill(519, trackY, 7, trackHeight, line);
+        fill(519, bar.y, 7, bar.height, manualPage ? alt : dim);
+    }
+    if (!bank[selected]) label(34, 51, "Click to write a pattern", dim, 13, codeFont);
+    for (let i = 0; i < visible && i + topLine < lines.length; i++) {
+        const {number, cells} = lines[i + topLine];
+        const y = 45 + rowHeight * i;
+        if (number) label(25 - 6 * String(number).length, y, number, dim, 10, codeFont);
+        const palette = [fg, dim, alt, accent];
+        for (let j = 0; j < cells.length; j++) {
+            const [ch, pos, , color] = cells[j];
+            const x = left + cellWidth*j;
+            const on = lit(pos);
+            if (on) fill(x, y-12, cellWidth, 16, alt);
+            label(x, y, ch, on ? bg : palette[color], 13, codeFont);
         }
     }
     fill(0, 121, 532, 1, line);

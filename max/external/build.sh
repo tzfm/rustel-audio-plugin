@@ -35,8 +35,10 @@ plutil -insert CFBundleName -string "$name" "$plist"
 plutil -insert CFBundleExecutable -string "$name" "$plist"
 plutil -insert CFBundlePackageType -string iLaX "$plist"
 plutil -insert CFBundleSignature -string max2 "$plist"
-plutil -insert CFBundleShortVersionString -string 1.1.0 "$plist"
-plutil -insert CFBundleVersion -string 2 "$plist"
+package=$(cargo pkgid --locked)
+version=${package##*@}
+plutil -insert CFBundleShortVersionString -string "${version%%-*}" "$plist"
+plutil -insert CFBundleVersion -string "${version%%-*}" "$plist"
 codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"
 if [ -e "$out/$name.mxo" ]; then

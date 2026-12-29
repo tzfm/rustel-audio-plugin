@@ -7,17 +7,34 @@
 
 ### Live coding in your DAW
 
-A VST3 instrument for Strudel, Tidal, Mondo, mini-notation and SuperCollider.
+Write patterns in Strudel, Tidal, Mondo, mini-notation and SuperCollider with the VST3,
+or code right in Ableton Live with the Max for Live instrument.
 
 [Download](https://github.com/tzfm/rustel-audio-plugin/releases) ·
 [Outputs](#stereo-outputs) · [Inputs](#live-input) · [MIDI](#midi) ·
-[Automation](#automation-and-rendering) · [Hydra](#hydra) · [Build](#build) · [Max for Live](max/README.md)
+[Automation](#automation-and-rendering) · [Hydra](#hydra) · [Build](#build) · [Ableton Live](#ableton-live)
 
 <img src="docs/assets/rustel.gif" width="877" alt="rustel highlights the notes playing at 150 BPM as two orbit meters pulse and a red Hydra pattern moves beside the code.">
 
 </div>
 
-## Start playing
+## Ableton Live
+
+**Play a loop. Click a note. Rewrite the beat while it plays.**
+
+Drop `rustel.amxd` on a MIDI track and click the skull to open the resizable editor above Device View. Watch the active notes light up in both views. Here the kick moves to its own output with `.orbit(2)`.
+
+<p align="center">
+  <img src="docs/assets/rustel-live.gif" width="877" alt="The rustel editor above Device View. Play switches to Stop, notes light up, and typing .orbit(2) moves the kick to its own meter.">
+</p>
+
+Preview a pattern while Live is stopped, then hit Space to bring in the rest of the Set. Automate up to 16 patterns and mix individual orbits on separate tracks.
+
+The **Max for Live** project includes an example Set and its own engine. It runs on Apple silicon and Windows x64 with Live 12 and Max for Live. The Windows build still needs a test inside Live.
+
+[Install and play](max/INSTALL.md) · [Build the device](max/README.md) · [Test notes](max/VERIFICATION.md)
+
+## Start playing with the VST3
 
 1. Quit your DAW. Extract the ZIP for Windows x64, Linux x64 or universal macOS.
 2. Replace any previous `Rustel.vst3` in your VST3 directory with the extracted plugin. Keep Linux and macOS bundles intact.

@@ -97,6 +97,8 @@ static void preview_check(harness *h) {
     CHECK(peak(h->samples[0], vector) == 0.);
     rustel_preview(h->bank, 1);
     block(h, vector, vector);
+    // A click just before Live stops must not start a queued preview.
+    rustel_preview(h->bank, 1);
     h->t.running = 0;
     block(h, parked, vector);
     CHECK(!status(h).running && peak(h->samples[0], vector) == 0.);
@@ -372,12 +374,18 @@ int main(void) {
     harness h = {.bank = rustel_new(), .t = {.tempo = 24000, .pattern = 1,
         .play = 1, .sync = 1, .output = -6, .tail = 100}};
     CHECK(h.bank);
+    CHECK(!rustel_prepare(h.bank, 0, vector));
+    CHECK(!rustel_prepare(h.bank, rate, 0));
     rustel_code(h.bank, 2, "note(\"c4*4\").s(\"sine\").orbit(15).gain(.3)");
     rustel_code(h.bank, 3, "note(\"c3*4\").midichan(2).midi(\"Instrument\")");
     rustel_code(h.bank, 6, "$: note(\"c3*4\").s(\"sine\").sustain(1).gain(.3)\n"
                             "$: note(\"c3*16\").midichan(2).midi(\"Instrument\")");
     h.audio = rustel_prepare(h.bank, rate, vector);
     CHECK(h.audio);
+    CHECK(rustel_render(h.audio, &h.t, NULL, NULL, channels, vector) < 0);
+    report reused = {.count = 128, .error = "stale"};
+    rustel_report(h.bank, 1, &reused);
+    CHECK(!reused.count && !reused.error[0]);
     block(&h, 0, vector);
     CHECK(peak(h.samples[0], vector) == 0.);
     preview_check(&h);

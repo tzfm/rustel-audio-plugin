@@ -16,24 +16,26 @@ function build(...args) {
         execFileSync(process.execPath, [script, dir, ...args], {cwd: dir, stdio: 'pipe'});
         return {
             device: readFileSync(join(dir, 'rustel.amxd')),
-            display: readFileSync(join(dir, 'rustel.score.js'), 'utf8')
+            display: readFileSync(join(dir, 'rustel.score.js'), 'utf8'),
+            preview: readFileSync(join(dir, 'rustel.preview.js'), 'utf8')
         };
     } finally {
         rmSync(dir, {recursive: true, force: true});
     }
 }
-const {device, display} = build();
+const {device, display, preview} = build();
 
 test('both platforms use the same relative device and score with the native Max external', () => {
     const mac = build('macos-arm64');
     const windows = build('windows-x64');
     assert.deepEqual(device, process.platform === 'win32' ? windows.device : mac.device);
     const score = {name: 'rustel.score.js', type: 'TEXT', implicit: 1};
-    function patch({device, display: script}, player) {
+    function patch({device, display: script, preview: button}, player) {
+        assert.equal(button, preview);
         assert.equal(script, display);
         assert.equal(device.readUInt32LE(28), device.length - 32);
         const {patcher: {dependency_cache, ...patcher}} = JSON.parse(device.subarray(32, -1));
-        assert.deepEqual(dependency_cache, [player, score]);
+        assert.deepEqual(dependency_cache, [player, score, {name: 'rustel.preview.js', type: 'TEXT', implicit: 1}]);
         return patcher;
     }
     assert.deepEqual(
@@ -95,12 +97,15 @@ test('patch routes transport, MIDI, automation and 17 stereo pairs to valid port
     assert.equal(preview.parameter_enable, 0);
     assert.ok(!preview.hidden && play.hidden);
     assert.deepEqual(preview.presentation_rect, play.presentation_rect);
-    for (const button of [preview, play]) {
-        assert.equal(button.maxclass, 'live.text');
-        assert.equal(button.mode, 1);
-        assert.equal(button.text, 'Play');
-        assert.equal(button.texton, 'Stop');
-    }
+    assert.equal(play.maxclass, 'live.text');
+    assert.equal(play.mode, 1);
+    assert.equal(play.varname, 'play');
+    assert.deepEqual(play.saved_attribute_attributes.valueof.parameter_initial, [1]);
+    assert.equal(preview.maxclass, 'v8ui');
+    assert.equal(preview.filename, 'rustel.preview.js');
+    assert.ok(!boxes.has('editor'));
+    assert.ok(!patcher.boxes.some(({box}) => box.maxclass === 'textedit'));
+    check('report:0>preview:0');
     assert.equal(boxes.get('audition').text, 'report toggle');
     check('preview:0>audition:0');
     check('audition:0>display:0');
@@ -141,42 +146,42 @@ test('patch routes transport, MIDI, automation and 17 stereo pairs to valid port
     check('scores:0>read:0');
     check('read:0>display:0');
     const scores = boxes.get('scores');
+    assert.equal(scores.text, 'pattr scores @thru 2');
+    assert.deepEqual(scores.restore, [0]);
     assert.equal(scores.saved_object_attributes.parameter_enable, 1);
     assert.equal(scores.saved_attribute_attributes.valueof.parameter_type, 3);
     assert.equal(scores.saved_attribute_attributes.valueof.parameter_invisible, 1);
 });
 
 // Model only the Max messages crossing the display boundary.
-function instance() {
+function instance(os = 'macintosh') {
     const sent = [], highlighted = [], labels = [], changes = [];
-    const editor = {
-        hidden: 1,
+    const faces = new Set();
+    const pixels = [];
+    const pattern = {
         message(name, value) {
-            if (name === 'set') this.draft = value;
-            if (name === 'bang') ui.text(this.draft);
+            changes.push(['pattern', name, value]);
+            if (name === 'int') ui.pattern(value);
         }
     };
-    const controls = {editor};
-    for (const id of ['play', 'preview', 'pattern']) {
-        controls[id] = {
-            hidden: id === 'play' ? 1 : 0,
-            message(name, value) {
-                changes.push([id, name, value]);
-                if (id === 'pattern' && name === 'int') ui.pattern(value);
-            }
-        };
-    }
     const colors = {
         live_lcd_bg: [0, 0, 0, 1],
         live_lcd_control_fg: [1, .5, 0, 1],
         live_lcd_control_fg_alt: [.2, .7, .9, 1]
     };
     const ui = {
-        patcher: {getnamed: name => controls[name]},
+        patcher: {getnamed(name) {
+            assert.equal(name, 'pattern');
+            return pattern;
+        }},
         outlet: (...args) => sent.push(args),
-        max: {getcolor: name => colors[name]},
+        max: {os, getcolor: name => colors[name]},
         mgraphics: {
-            init() {}, redraw() {}, rectangle() {}, fill() {}, select_font_face() {},
+            init() {}, redraw() {}, fill() {},
+            rectangle(x, y, w, h) {
+                if (w === 1 && h === 1) pixels.push([x, y]);
+            },
+            select_font_face(face) { faces.add(face); },
             ellipse() {}, set_line_width() {}, line_to() {}, stroke() {},
             set_font_size() {}, move_to() {},
             set_source_rgba(color) { this.color = color; },
@@ -188,33 +193,19 @@ function instance() {
     };
     runInNewContext(display, ui, {filename: 'rustel.score.js'});
     function frame() {
-        labels.length = 0;
+        labels.length = pixels.length = 0;
         ui.paint();
         return labels;
     }
-    function edit() {
-        ui.onclick(490, 16);
-        assert.deepEqual(sent.pop(), [0, 'collapse']);
-    }
-    return {ui, sent, editor, highlighted, frame, edit, controls, changes};
+    return {ui, sent, highlighted, frame, changes, faces, pixels};
 }
 
-test('Cancel discards edits and automation cannot move a draft to another slot', () => {
-    const {ui, sent, editor, edit} = instance();
-    edit();
-    assert.equal(editor.hidden, 0);
-    assert.ok(editor.draft.length);
-    editor.draft = 'discard';
-    ui.onclick(432, 16);
-    ui.text('stale');
-    assert.equal(editor.hidden, 1);
-    assert.deepEqual(sent, []);
-    ui.pattern(16);
-    edit();
-    editor.draft = 'note("a2 b2")\r\n  .gain(.2) // é, 🌙';
+test('panel code survives automation, a Set round trip and reopening at the selected slot', () => {
+    const {ui, sent} = instance();
+    const draft = 'note("a2 b2")\r\n  .gain(.2) // é, 🌙';
     ui.pattern(2);
-    ui.onclick(495, 16);
-    assert.deepEqual(sent[0], [0, 'code', 16, editor.draft.replace('\r\n', '\n')]);
+    ui.report('edited', 16, draft);
+    assert.deepEqual(sent[0], [0, 'code', 16, draft.replace('\r\n', '\n')]);
     assert.equal(sent[1][0], 1);
     const restored = instance();
     restored.ui.scores(sent[1][1]);
@@ -222,15 +213,14 @@ test('Cancel discards edits and automation cannot move a draft to another slot',
     for (let i = 0; i < 16; i++) assert.deepEqual(restored.sent[i].slice(0, 3), [0, 'code', i + 1]);
     assert.deepEqual(restored.sent[15], sent[0]);
     restored.ui.pattern(16);
-    restored.edit();
-    assert.equal(restored.editor.draft, sent[0][3]);
+    restored.ui.onclick(14, 16);
+    assert.deepEqual(restored.sent.pop(), expansion(16, -1, sent[0][3], 16));
 });
 
 test('two UTF-8 byte ranges highlight only the corresponding code after a wrap', () => {
-    const {ui, highlighted, edit} = instance();
+    const {ui, highlighted} = instance();
     const prefix = '// é ♫ 🌙\n' + ' '.repeat(63);
-    edit();
-    ui.text(prefix + 'c3 g4');
+    ui.report('edited', 1, prefix + 'c3 g4');
     const start = Buffer.byteLength(prefix);
     ui.report('highlight', start, start + 2, start + 4, start + 5);
     ui.paint();
@@ -242,10 +232,9 @@ test('two UTF-8 byte ranges highlight only the corresponding code after a wrap',
 });
 
 test('Earlier and Later hold the chosen page until transport changes', () => {
-    const {ui, frame, edit} = instance();
+    const {ui, frame} = instance();
     const page = () => frame().filter(s => /^[A-J]$/.test(s)).join('');
-    edit();
-    ui.text('ABCDEFGHIJ'.split('').join('\n'));
+    ui.report('edited', 1, 'ABCDEFGHIJ'.split('').join('\n'));
     ui.report('state', 1, 0, 120);
     ui.report('highlight', 0, 1);
     assert.equal(page(), 'ABCDE');
@@ -261,13 +250,50 @@ test('Earlier and Later hold the chosen page until transport changes', () => {
     assert.equal(page(), 'FGHIJ');
 });
 
+test('pattr recall restores the original bank without changing another device or writing back', () => {
+    const a = instance(), b = instance('windows');
+    a.ui.scores(0);
+    assert.deepEqual(a.sent, []);
+    a.ui.bang();
+    const defaults = a.sent.splice(0);
+    a.ui.report('edited', 1, 'first');
+    b.ui.report('edited', 1, 'second');
+    const saved = a.sent.at(-1)[1];
+    a.sent.length = b.sent.length = 0;
+    a.ui.report('highlight', 0, 1);
+    a.ui.report('error', 'old error');
+    a.ui.scores(0);
+    assert.deepEqual(a.sent, defaults);
+    assert.ok(!a.frame().includes('old error'));
+    assert.deepEqual(a.highlighted, []);
+    a.ui.scores(saved);
+    assert.equal(a.sent.length, 32);
+    assert.deepEqual(a.sent[16], [0, 'code', 1, 'first']);
+    assert.deepEqual(b.sent, []);
+    b.frame();
+    assert.deepEqual(a.faces, new Set(['Arial', 'Menlo']));
+    assert.deepEqual(b.faces, new Set(['Arial', 'Consolas']));
+    b.ui.onclick(14, 16);
+    assert.deepEqual(b.sent, [expansion(1, -1, 'second', 16)]);
+});
+
+test('pattern messages select the same slot as the native player and clear the old error', () => {
+    const {ui, sent, frame} = instance();
+    ui.report('error', 'pattern one');
+    ui.pattern(3.75);
+    ui.pattern(NaN);
+    assert.ok(!frame().includes('pattern one'));
+    ui.onclick(14, 12);
+    assert.equal(sent.pop()[2], 3);
+});
+
 test('malformed recall preserves the bank and reports an error until a valid recall', () => {
-    const {ui, sent, frame, edit} = instance();
-    edit();
-    ui.text('note("a3")');
+    const {ui, sent, frame} = instance();
+    ui.report('edited', 1, 'note("a3")');
     const saved = sent[1][1];
     sent.length = 0;
-    for (const bad of ['v1_%', 'v1_[]', 'v1_' + encodeURIComponent(JSON.stringify(Array(16).fill(3)))]) {
+    const encoded = value => 'v1_' + encodeURIComponent(JSON.stringify(Array(16).fill(value)));
+    for (const bad of ['v1_%', 'v1_[]', 'v2_unsupported', encoded(3), encoded('a\0b')]) {
         ui.scores(bad);
         ui.report('state', 1, 0, 120);
         assert.ok(frame().includes('Could not read saved code'));
@@ -281,40 +307,57 @@ test('malformed recall preserves the bank and reports an error until a valid rec
     }
 });
 
-test('stopped preview and host playback use separate buttons and never write from paint', () => {
-    const {ui, frame, controls, sent, changes} = instance();
-    ui.report('state', 0, 0, 120, 0, 0, 0);
-    ui.report('toggle');
+test('preview paints the reported action and cannot change playback or automation while Live runs', () => {
+    const {ui, sent, changes, frame} = instance();
+    let label, opacity, redraws = 0;
+    const button = {
+        max: ui.max,
+        mgraphics: {
+            ...ui.mgraphics,
+            redraw() { redraws++; },
+            text_measure: text => [text.length * 6, 11],
+            show_text(text) { label = text; opacity = this.color[3]; }
+        },
+        outlet(index, message) {
+            assert.deepEqual([index, message], [0, 'bang']);
+            ui.report('toggle');
+        }
+    };
+    runInNewContext(preview, button, {filename: 'rustel.preview.js'});
+    function state(playing, host, audition, tail, expected) {
+        const report = ['state', playing, 0, 120, host, audition, tail, 0];
+        ui.report(...report);
+        button.report(...report);
+        button.paint();
+        assert.equal(label, expected);
+        assert.equal(opacity < 1, !!host);
+    }
+    state(0, 0, 0, 0, 'Play');
+    button.onclick();
     assert.deepEqual(sent.pop(), [0, 'preview', 1]);
-    ui.report('state', 1, 0, 120, 0, 1, 0);
-    assert.deepEqual(changes.pop(), ['preview', 'set', 1]);
-    assert.ok(frame().includes('Preview'));
+    state(1, 0, 1, 0, 'Stop');
+    assert.equal(redraws, 1);
+    button.report('meters', 1, 0);
+    state(1, 0, 1, 0, 'Stop');
+    assert.equal(redraws, 1);
+    button.onclick();
+    assert.deepEqual(sent.pop(), [0, 'preview', 0]);
+    state(0, 0, 0, 1, 'Cut');
     ui.report('toggle');
     assert.deepEqual(sent.pop(), [0, 'preview', 0]);
-    ui.report('state', 0, 0, 120, 0, 0, 1);
-    assert.ok(frame().includes('Tail'));
-    ui.report('toggle');
-    assert.deepEqual(sent.pop(), [0, 'preview', 0]);
-    ui.report('state', 1, 0, 120, 1, 0, 0);
-    assert.equal(controls.preview.hidden, 1);
-    assert.equal(controls.play.hidden, 0);
-    assert.deepEqual(changes.pop(), ['preview', 'set', 0]);
-    assert.ok(!frame().includes('Preview'));
-    ui.report('toggle');
-    assert.deepEqual(changes.pop(), ['play', 'int', 0]);
-    ui.report('state', 0, 1, 120, 1, 0, 0);
-    ui.report('toggle');
-    assert.deepEqual(changes.pop(), ['play', 'int', 1]);
-    ui.report('state', 0, 1, 120, 0, 0, 0);
-    assert.equal(controls.preview.hidden, 0);
-    assert.equal(controls.play.hidden, 1);
-    assert.ok(changes.every(([control, name]) => control === 'preview' && name === 'set'));
-    changes.length = 0;
-    ui.report('state', 0, 1, 120, 0, 0, 0);
-    frame();
-    frame();
-    assert.deepEqual(changes, []);
-    assert.deepEqual(sent, []);
+    state(0, 0, 0, 0, 'Play');
+    state(1, 0, 1, 0, 'Stop');
+    for (const playing of [1, 0]) {
+        state(playing, 1, 0, 0, 'Play');
+        assert.equal(frame().includes('Play off'), !playing);
+        button.onclick();
+        ui.report('toggle'); // Also ignore the editor shortcut.
+        assert.deepEqual(sent, []);
+        assert.deepEqual(changes, []);
+    }
+    state(0, 0, 0, 0, 'Play');
+    button.onclick();
+    assert.deepEqual(sent, [[0, 'preview', 1]]);
 });
 
 function expansion(slot, offset, source, y = -1) {
@@ -336,7 +379,7 @@ test('clicks expand the score at a UTF-16 offset across wraps, blank lines and U
 });
 
 test('expanded editor can choose a slot and commit to it after automation moves away', () => {
-    const {ui, edit, editor, sent, changes} = instance();
+    const {ui, sent, changes} = instance();
     for (const slot of [0, 1.5, 17]) {
         ui.report('choose', slot);
         ui.report('edited', slot, 'invalid');
@@ -345,21 +388,16 @@ test('expanded editor can choose a slot and commit to it after automation moves 
     assert.deepEqual(changes, [['pattern', 'int', 14]]);
     assert.deepEqual(sent, [expansion(14, -1, '')]);
     ui.pattern(3);
-    edit();
-    editor.draft = 'a separate draft';
+    ui.report('edited', 3, 'a separate pattern');
     ui.pattern(5);
     ui.report('edited', 14, 'a\rb');
     assert.deepEqual(sent.at(-2), [0, 'code', 14, 'a\nb']);
-    assert.equal(editor.draft, 'a separate draft');
-    assert.equal(editor.hidden, 0);
-    ui.onclick(495, 16);
-    assert.deepEqual(sent.at(-2), [0, 'code', 3, 'a separate draft']);
     ui.report('edited', 14); // Max can omit an empty trailing symbol.
     assert.deepEqual(sent.at(-2), [0, 'code', 14, '']);
     const restored = instance();
     restored.ui.scores(sent.at(-1)[1]);
     assert.deepEqual(restored.sent[13], [0, 'code', 14, '']);
-    assert.deepEqual(restored.sent[2], [0, 'code', 3, 'a separate draft']);
+    assert.deepEqual(restored.sent[2], [0, 'code', 3, 'a separate pattern']);
     ui.onclick(14, 16);
     assert.deepEqual(sent.at(-1), expansion(5, -1, '', 16));
 });
@@ -396,15 +434,26 @@ test('wheel and thumb retain the manual viewport while events advance', () => {
     assert.deepEqual(sent, [expansion(1, 20, source, 40)]);
 });
 
-test('the arrow toggles the panel and soft wraps do not increment line numbers', () => {
-    const {ui, sent, frame} = instance();
-    const code = 'x'.repeat(80) + '\nnext';
-    ui.report('edited', 1, code);
-    ui.onclick(14, 12);
-    assert.deepEqual(sent.pop(), expansion(1, -1, code, 12));
-    ui.report('state', 0, 0, 120, 0, 0, 0, 1);
-    ui.onclick(14, 12);
-    assert.deepEqual(sent.pop(), [0, 'collapse']);
-    const labels = frame();
-    assert.deepEqual(labels.slice(0, labels.indexOf('Orbits')).filter(t => /^\d+$/.test(t)), ['1', '2']);
+test('the arrow, skull and full rustel mark toggle the editor in both states', () => {
+    const {ui, sent, frame, pixels} = instance();
+    const source = 'x'.repeat(80) + '\nnext';
+    ui.report('edited', 1, source);
+    for (const open of [0, 1]) {
+        ui.report('state', 0, 0, 120, 0, 0, 0, open);
+        const labels = frame();
+        assert.ok(!labels.includes('Editor'));
+        assert.ok(!labels.includes('Edit Inline'));
+        assert.ok(labels.includes('P01'));
+        assert.ok(labels.indexOf('P01') < labels.indexOf('120.0 BPM'));
+        assert.deepEqual(labels.filter(t => /^\d+$/.test(t)).slice(0, 2), ['1', '2']);
+        assert.ok(pixels.some(([x]) => x === 108)); // Last column of the L.
+        for (const x of [14, 38, 57, 72, 92, 108]) {
+            ui.onclick(x, 12);
+            assert.deepEqual(sent.pop(), open ? [0, 'collapse'] : expansion(1, -1, source, 12));
+        }
+        ui.onclick(490, 16);
+        assert.equal(sent.length, 2);
+    }
+    ui.pattern(16);
+    assert.ok(frame().includes('P16'));
 });

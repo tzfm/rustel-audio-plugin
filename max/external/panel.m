@@ -20,13 +20,26 @@
 - (void)layoutPanel;
 - (void)anchorAt:(CGFloat)y;
 @property NSInteger slot, choose, zoom;
-@property BOOL dirty, toggle;
+@property BOOL dirty, toggle, disposed;
 - (void)flush;
 - (void)listen:(id)sender;
+- (void)updatePreview:(const report *)info;
 - (void)scale:(NSButton *)sender;
 - (void)loadSource:(NSString *)code slot:(NSInteger)slot caret:(NSInteger)caret;
 - (void)update:(const report *)info slot:(long)slot;
 @end
+
+// The engine and the JS bank use LF and NUL-terminated UTF-8 strings.
+// A pasted NUL must not silently drop the remainder of a pattern.
+static NSString *plainScore(NSString *source) {
+    if ([source containsString:@"\r"]) {
+        source = [source stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
+        source = [source stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
+    }
+    if ([source containsString:@"\0"])
+        source = [source stringByReplacingOccurrencesOfString:@"\0" withString:@"\uFFFD"];
+    return source;
+}
 
 // The top edge is the only resize target. Keep the bottom on the device.
 @interface RustelDivider : NSView
@@ -79,7 +92,8 @@
                                     origin.y + y) withAttributes:ink];
     };
     [layout enumerateLineFragmentsForGlyphRange:glyphs usingBlock:
-        ^(NSRect line, NSRect used, NSTextContainer *container, NSRange range, BOOL *stop) {
+        ^(NSRect line, __unused NSRect used, __unused NSTextContainer *container,
+          NSRange range, __unused BOOL *stop) {
             if (!range.length) return;
             NSUInteger index = [layout characterIndexForGlyphAtIndex:range.location];
             if (!index || [source characterAtIndex:index-1] == '\n') draw(NSMinY(line));
@@ -299,21 +313,40 @@ static NSColor *color(double *rgb) {
 
 - (void)flush { self.changed = 0; }
 - (void)listen:(id)sender {
+    if (!self.play.enabled) return;
     [self flush];
     self.toggle = YES;
     [self makeFirstResponder:self.score];
+}
+- (void)updatePreview:(const report *)info {
+    BOOL enabled = !info->host_running;
+    // Live can start between a click and the next Max poll.
+    if (!enabled) self.toggle = NO;
+    if (self.play.enabled != enabled) {
+        self.play.enabled = enabled;
+        self.play.contentTintColor = enabled ? self.fg : [self.fg colorWithAlphaComponent:.45];
+        self.play.toolTip = enabled ? @"Play or stop this pattern  ⌘↩" :
+                                     @"Stop Live to preview this pattern";
+    }
+    NSString *action = !enabled ? @"Play" : info->previewing ? @"Stop" : info->tailing ? @"Cut" : @"Play";
+    if (![self.play.title isEqual:action]) self.play.title = action;
 }
 - (void)changePattern:(id)sender {
     [self flush];
     self.choose = self.patterns.indexOfSelectedItem + 1;
 }
 - (void)windowWillClose:(NSNotification *)notification {
+    // A queued choose would reopen a dismissed sibling on the next poll.
+    self.choose = 0;
+    self.toggle = NO;
     [self flush];
     [self.parentWindow removeChildWindow:self];
 }
 - (void)windowDidResignKey:(NSNotification *)notification { [self flush]; }
 
 - (void)loadSource:(NSString *)code slot:(NSInteger)slot caret:(NSInteger)caret {
+    if (!code || self.dirty || self.score.hasMarkedText) return;
+    code = plainScore(code);
     if (slot != self.slot || ![code isEqualToString:self.score.string]) {
         self.slot = slot;
         self.title = [NSString stringWithFormat:@"rustel   ·   Pattern %02ld", (long)slot];
@@ -351,6 +384,7 @@ static NSColor *color(double *rgb) {
 // Syntax and event colors live in the layout manager. They never mutate
 // text storage, the selection, the undo stack or the visible scroll rect.
 - (void)paintEvents:(const report *)info count:(int)count {
+    count = MIN(MAX(count, 0), (int)(sizeof(info->ranges) / sizeof(info->ranges[0])));
     NSData *key = [NSData dataWithBytes:info->ranges length:count * sizeof(int32_t)];
     if ([key isEqual:self.lastRanges]) return;
     self.lastRanges = key;
@@ -368,7 +402,7 @@ static NSColor *color(double *rgb) {
     NSData *utf8 = [source dataUsingEncoding:NSUTF8StringEncoding];
     for (int i = 0; i + 1 < count; i += 2) {
         int start = info->ranges[i], end = info->ranges[i+1];
-        if (start < 0 || end <= start || end > utf8.length) continue;
+        if (start < 0 || end <= start || (NSUInteger)end > utf8.length) continue;
         // rustel offsets count UTF-8 bytes, AppKit indexes UTF-16 units.
         const char *bytes = utf8.bytes;
         NSString *prefix = [[NSString alloc] initWithBytes:bytes length:start encoding:NSUTF8StringEncoding];
@@ -385,8 +419,6 @@ static NSColor *color(double *rgb) {
     NSString *mode = info->host_running ? @"Live" : info->previewing ? @"Preview" : @"Stopped";
     NSString *tempo = [NSString stringWithFormat:@"%@   ·   %.1f BPM",mode,info->tempo];
     if (![self.tempo.stringValue isEqual:tempo]) self.tempo.stringValue = tempo;
-    NSString *action = info->running ? @"Stop" : !info->host_running && info->tailing ? @"Cut" : @"Play";
-    if (![self.play.title isEqual:action]) self.play.title = action;
     NSString *message = @"";
     BOOL error = current && info->error[0] && !self.dirty;
     if (!current) message = [NSString stringWithFormat:@"Editing pattern %ld    ·    Device on pattern %ld",
@@ -404,14 +436,15 @@ static NSColor *color(double *rgb) {
 @end
 
 void *editor_open(void *editor, long slot, long caret, double rgb[9], const char *source, double y) {
-    if (!NSThread.isMainThread) return editor;
+    if (!NSThread.isMainThread || slot < 1 || slot > 16) return editor;
     RustelWindow *window = (__bridge RustelWindow *)editor;
+    NSString *code = source ? [NSString stringWithUTF8String:source] : window.score.string;
+    if (!code || window.disposed) return editor;
     if (!window) {
         window = [[RustelWindow alloc] initWithPalette:rgb];
         editor = (__bridge_retained void *)window;
     }
-    NSString *code = source ? [NSString stringWithUTF8String:source] : window.score.string;
-    [window loadSource:code ?: @"" slot:slot caret:caret];
+    [window loadSource:code slot:slot caret:caret];
     [window anchorAt:y];
     [window makeKeyAndOrderFront:nil];
     [window makeFirstResponder:window.score];
@@ -419,10 +452,10 @@ void *editor_open(void *editor, long slot, long caret, double rgb[9], const char
 }
 
 void editor_sync(void *editor, long slot, const char *source) {
-    if (!editor || !NSThread.isMainThread) return;
+    if (!editor || !source || !NSThread.isMainThread) return;
     RustelWindow *window = (__bridge RustelWindow *)editor;
     if (window.slot == slot && !window.dirty && window.isVisible)
-        [window loadSource:[NSString stringWithUTF8String:source] ?: @"" slot:slot caret:-1];
+        [window loadSource:[NSString stringWithUTF8String:source] slot:slot caret:-1];
 }
 
 // Max owns the scheduling. Don't retain a reference to a DSP object in
@@ -430,28 +463,42 @@ void editor_sync(void *editor, long slot, const char *source) {
 int editor_poll(void *editor, long slot, const report *info, void *owner, editor_event send) {
     if (!editor || !NSThread.isMainThread) return 0;
     RustelWindow *window = (__bridge RustelWindow *)editor;
+    if (window.disposed) return 0;
+    if (info) [window updatePreview:info];
+    if (window.score.hasMarkedText) return 0;
     int edited = 0;
-    if (window.dirty && !window.score.hasMarkedText &&
-        (!info || NSProcessInfo.processInfo.systemUptime - window.changed >= .18)) {
+    if (window.dirty && (!info || !window.changed ||
+        NSProcessInfo.processInfo.systemUptime - window.changed >= EDIT_IDLE_MS / 1000.)) {
+        NSString *code = plainScore(window.score.string);
+        const char *text = code.UTF8String;
+        if (!text) return 0;
         window.dirty = NO;
         edited = window.slot == slot;
-        send(owner, "edited", window.slot, window.score.string.UTF8String);
+        send(owner, "edited", window.slot, text);
     }
-    if (!info) return edited;
+    // Max outlets can synchronously close or remove the owning device.
+    if (!info || window.disposed) return edited;
     if (window.choose) {
         long next = window.choose;
         window.choose = 0;
         send(owner, "choose", next, NULL);
+        if (window.disposed) return edited;
     }
     if (window.toggle) {
         window.toggle = NO;
         send(owner, "toggle", 0, NULL);
     }
-    if (window.isVisible) {
+    if (!window.disposed && window.isVisible) {
         [window layoutPanel];
         [window update:info slot:slot];
     }
     return edited;
+}
+
+int editor_pending(void *editor, long slot) {
+    if (!editor || !NSThread.isMainThread) return 0;
+    RustelWindow *window = (__bridge RustelWindow *)editor;
+    return window.slot == slot && (window.dirty || window.score.hasMarkedText);
 }
 
 int editor_visible(void *editor) {
@@ -464,6 +511,7 @@ void editor_close(void *editor) {
 void editor_free(void *editor) {
     if (!editor) return;
     RustelWindow *window = (__bridge_transfer RustelWindow *)editor;
+    window.disposed = YES;
     if (NSThread.isMainThread) [window close];
     else dispatch_async(dispatch_get_main_queue(), ^{ [window close]; });
 }
