@@ -54,7 +54,14 @@ static NSString *plainScore(NSString *source) {
     self.anchor = event.locationInWindow.y - NSHeight(self.window.frame);
 }
 - (void)mouseDragged:(NSEvent *)event {
+    // Max's 50 ms UI poll already lays out the window. Keep just the
+    // newest height between polls instead of resizing for every sample.
     RustelWindow *window = (RustelWindow *)self.window;
+    if (window.isVisible) window.preferredHeight = event.locationInWindow.y - self.anchor;
+}
+- (void)mouseUp:(NSEvent *)event {
+    RustelWindow *window = (RustelWindow *)self.window;
+    if (!window.isVisible) return;
     window.preferredHeight = event.locationInWindow.y - self.anchor;
     [window layoutPanel];
 }
@@ -177,7 +184,7 @@ static NSColor *color(double *rgb) {
     CGFloat bottom = MIN(self.bottomInset, NSHeight(area)-205);
     CGFloat height = MIN(MAX(120, self.preferredHeight), NSHeight(area)-bottom-68);
     NSRect frame = NSMakeRect(NSMinX(area)+9, NSMinY(area)+bottom, NSWidth(area)-18, height);
-    if (!NSEqualRects(self.frame,frame)) [self setFrame:frame display:YES];
+    if (!NSEqualRects(self.frame,frame)) [self setFrame:frame display:NO];
 }
 
 - (void)windowDidResize:(NSNotification *)note {

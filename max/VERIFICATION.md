@@ -34,6 +34,16 @@ The final editor uses a borderless AppKit panel above the device. Its top edge c
 
 Tested the panel offscreen in both palettes with a simulated parent window. The bottom edge stayed fixed over heights of 180–520 points and widths of 550–1,260 points. Checked UTF-8 highlighting on a 120-line score, manual scrolling through a slot change, wrapping, zoom to 32 points, undo and flushing the correct draft when changing slots. In Live 12.4.16 the expanded editor opened above Device View with a four-pixel gap on the Retina display. The compact display tests include caret placement, scroll handling and saved pattern recall. In Live, dragging the grip down by 166 screen pixels reduced the panel height from 600 to 434 pixels. Switching to A-Reverb dismissed the open editor. The separate inline Apply/Cancel editor used in the initial recall test has since been removed.
 
+### Resize performance
+
+The editor takes the latest drag position on each 50 ms UI poll and applies the release position immediately. The Windows toolbar only needs a new layout when the width or display scale changes.
+
+In an offscreen Mac replay with a 120-line score, 1,000 pointer moves over 80 polls caused 80 frame changes, down from 1,000. The compact score requested zero additional paints across 100 identical idle reports. These tests count work in the editor. They do not measure total Live CPU usage or fan speed.
+
+In Live on Mac, dragging the grip down and back took the editor from 600 to 386 pixels and back to 600. A second drag during preview kept the caret at column 33 and both views highlighted the same note.
+
+To check Windows 11, restart Live between builds and open the same example Set. Compare Live and Desktop Window Manager CPU and GPU usage while idle, while dragging the top edge up and down for ten seconds, and after release. Repeat during preview. Check that the bottom edge stays put and the last height, selection, scrolling and event highlights remain correct.
+
 ## Tempo changes and loop boundaries
 
 Used the same three parts for the Live exports and loop trace, with a locally cached hi-hat sample.

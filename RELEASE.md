@@ -9,7 +9,7 @@ Set the package version in `Cargo.toml` without the leading `v`. Update
 `Cargo.lock` and merge both changes into `main`.
 
 ```sh
-tag=v0.0.3
+tag=v0.0.4
 git fetch origin --tags
 git show --format=fuller origin/main
 git tag --list "$tag"

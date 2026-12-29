@@ -1,6 +1,10 @@
 // Real Win32 controls, with a throwaway owner in place of Live.
 #define NOMINMAX
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 #include <windows.h>
+#include <commctrl.h>
 #include <richedit.h>
 #include <cstdio>
 #include <cwchar>
@@ -29,6 +33,57 @@ static BOOL CALLBACK findEditor(HWND window, LPARAM data) {
     if (std::wcscmp(name, L"RustelMaxEditor") != 0) return TRUE;
     *reinterpret_cast<HWND *>(data) = window;
     return FALSE;
+}
+
+static RECT bounds(HWND window) {
+    RECT r{};
+    CHECK(GetWindowRect(window, &r));
+    return r;
+}
+
+static LRESULT CALLBACK countMoves(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                   UINT_PTR, DWORD_PTR data) {
+    if (msg == WM_WINDOWPOSCHANGING) ++*reinterpret_cast<int *>(data);
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+static void checkDrag(void *panel, HWND window, HWND score, const report &state) {
+    HWND play = GetDlgItem(window, 103);
+    int moves = 0;
+    CHECK(SetWindowSubclass(play, countMoves, 1, DWORD_PTR(&moves)));
+    const RECT initial = bounds(window);
+    const int step = MulDiv(12, GetDpiForWindow(window), 96);
+    LRESULT first = SendMessageW(score, EM_GETFIRSTVISIBLELINE, 0, 0);
+    CHARRANGE before{}, after{};
+    SendMessageW(score, EM_EXGETSEL, 0, LPARAM(&before));
+    SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(200, 3));
+    CHECK(GetCapture() == window);
+    // A burst of 50 moves per 50 ms poll, alternating directions.
+    for (int tick = 0; tick < 20; ++tick) {
+        RECT previous = bounds(window);
+        for (int i = 1; i <= 50; ++i) {
+            int y = 3 + (tick % 2 ? -1 : 1) * MulDiv(step, i, 50);
+            SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(200, y));
+            RECT current = bounds(window);
+            CHECK(EqualRect(&previous, &current));
+        }
+        editor_poll(panel, 2, &state, nullptr, receive);
+        RECT current = bounds(window);
+        CHECK(current.bottom == initial.bottom);
+        CHECK(std::abs(current.top - initial.top - (tick % 2 ? 0 : step)) <= 1);
+    }
+    // Mouse-up between ticks has its own final location.
+    SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(200, 3 + step));
+    SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(200, 3 + step / 2));
+    RECT finalRect = bounds(window);
+    CHECK(GetCapture() != window && finalRect.bottom == initial.bottom);
+    CHECK(std::abs(finalRect.top - initial.top - step / 2) <= 1);
+    CHECK(moves == 0);
+    CHECK(RemoveWindowSubclass(play, countMoves, 1));
+    SendMessageW(score, EM_EXGETSEL, 0, LPARAM(&after));
+    CHECK(before.cpMin == after.cpMin && before.cpMax == after.cpMax);
+    CHECK(first == SendMessageW(score, EM_GETFIRSTVISIBLELINE, 0, 0));
+    CHECK(!editor_pending(panel, 2) && events.empty());
 }
 
 static void checkPreview(void *panel, HWND window, HWND score) {
@@ -112,6 +167,7 @@ static void checkEditor(double *palette) {
     editor_poll(panel, 2, &state, nullptr, receive);
     CHECK(first == SendMessageW(score, EM_GETFIRSTVISIBLELINE, 0, 0));
     CHECK(events.empty());
+    checkDrag(panel, window, score, state);
     checkPreview(panel, window, score);
 
     // Slot changes during a pending edit cannot redirect the edit.
@@ -169,5 +225,5 @@ int main() {
     checkEditor(dark);
     checkEditor(light);
     OleUninitialize();
-    std::puts("Windows editor passed both palettes, scrolling, Unicode, slot ownership and transport.");
+    std::puts("Windows editor passed both palettes, resizing, scrolling, Unicode, slot ownership and transport.");
 }

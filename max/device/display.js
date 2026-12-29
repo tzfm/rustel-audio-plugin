@@ -16,9 +16,10 @@ defaults[0] = first;
 defaults[1] = '$: note("f2 ~ c3 eb3").s("sine").orbit(0).gain(.35)\n$: note("~ ab4 ~ g4").s("triangle").orbit(2)\n  .decay(.14).sustain(0).gain(.28)';
 defaults[2] = 'note("d4 [f4 a4] ~ c5").s("sine")\n  .decay(.18).sustain(0).orbit(15).gain(.35)';
 let bank = defaults.slice();
-let selected = 0, active = false, beat = 0, tempo = 0;
+let selected = 0, active = false, beat = -1, tempo = "Waiting";
 let expanded = false, hostRunning = false, previewing = false, tailing = false;
 let peaks = Array(16).fill(0), ranges = [], failure = "";
+let reportChanged = true;
 const visible = 5, left = 33, cellWidth = 8, rowHeight = 17, trackY = 32;
 const trackHeight = visible * rowHeight;
 let topLine = 0, manualPage = false, wheelRemainder = 0, grab = null;
@@ -102,15 +103,19 @@ function pattern(value) {
 }
 
 function transport(playing, position, bpm, host, preview, tail, open) {
+    const nextBeat = playing ? Math.floor(position) % 4 : -1;
+    const nextTempo = bpm ? bpm.toFixed(1) + " BPM" : "Waiting";
+    const changed = !!host !== hostRunning || !!playing !== active;
+    if (changed) follow();
+    if (changed || !!open !== expanded || !!preview !== previewing || !!tail !== tailing ||
+        nextBeat !== beat || nextTempo !== tempo || failure) reportChanged = true;
     expanded = !!open;
-    const changed = !!host !== hostRunning;
-    if (changed || !!playing !== active) follow();
     hostRunning = !!host;
     previewing = !!preview;
     tailing = !!tail;
     active = !!playing;
-    beat = position;
-    tempo = bpm;
+    beat = nextBeat;
+    tempo = nextTempo;
 }
 
 function expand(index, offset, y = -1) {
@@ -119,6 +124,10 @@ function expand(index, offset, y = -1) {
         ...rgb("live_lcd_control_fg"), ...rgb("live_lcd_control_fg_alt"), y, bank[index]);
 }
 
+function meterHeight(peak) { return Math.round(15 * peak); }
+
+// The player sends state, meters and highlights every 50 ms, even while
+// stopped. Request one paint at the end only if the display changed.
 function report(kind, ...args) {
     if (kind === "state") {
         transport(...args);
@@ -134,10 +143,16 @@ function report(kind, ...args) {
             expand(slot - 1, -1);
         }
     } else if (kind === "meters") {
-        peaks = args.map((v, i) => Math.max(peaks[i] * .79, Math.min(1, Math.sqrt(v))));
+        for (let i = 0; i < args.length; i++) {
+            const next = Math.max(peaks[i] * .79, Math.min(1, Math.sqrt(args[i])));
+            if (meterHeight(peaks[i]) !== meterHeight(next)) reportChanged = true;
+            peaks[i] = next;
+        }
     } else if (kind === "highlight") {
+        if (ranges.length !== args.length || args.some((v, i) => v !== ranges[i])) reportChanged = true;
         ranges = args;
-        g.redraw();
+        if (reportChanged) g.redraw();
+        reportChanged = false;
     } else if (kind === "error") {
         failure = String(args[0]);
         g.redraw();
@@ -278,9 +293,9 @@ function paint() {
     fill(116, 6, 1, 15, line);
     const cyan = bg[1] < .5 ? [ .25, .84, .93, 1 ] : [ .02, .39, .47, 1 ];
     label(126, 18, "P" + String(selected + 1).padStart(2, "0"), cyan, 12, codeFont);
-    label(160, 18, tempo ? tempo.toFixed(1) + " BPM" : "Waiting", dim);
+    label(160, 18, tempo, dim);
     for (let i = 0; i < 4; i++) {
-        fill(236 + i * 12, 12, 9, 4, active && (Math.floor(beat) % 4) === i ? accent : line);
+        fill(236 + i * 12, 12, 9, 4, beat === i ? accent : line);
     }
     if (previewing) label(295, 18, "Preview", alt);
     else if (tailing && !active) label(295, 18, "Tail", dim);
@@ -321,7 +336,7 @@ function paint() {
     label(9, 143, "Orbits", dim);
     for (let i = 0; i < 16; i++) {
         const x = 54 + i*30;
-        const h = Math.round(15 * peaks[i]);
+        const h = meterHeight(peaks[i]);
         fill(x, 131, 3, 15, line);
         if (h) fill(x, 146-h, 3, h, alt);
         label(x+8, 143, i, h ? fg : dim, 10);
