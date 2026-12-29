@@ -1,0 +1,13 @@
+#pragma once
+#include "bridge.h"
+
+// Only call from the low priority UI queue. No editor is allocated until
+// the user expands a score. Events are delivered back to the owning patch.
+typedef void (*editor_event)(void *, const char *, long, const char *);
+void *editor_open(void *editor, long slot, long caret, double rgb[9], const char *source, double y);
+void editor_sync(void *editor, long slot, const char *source);
+// Returns true if the requested slot was just committed.
+int editor_poll(void *editor, long slot, const report *info, void *owner, editor_event send);
+int editor_visible(void *editor);
+void editor_close(void *editor);
+void editor_free(void *editor);

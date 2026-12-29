@@ -38,7 +38,7 @@ function label(id, text, rect, attrs = {}) {
 // One main stereo pair and 16 independent taps. Route can also put any
 // individual orbit (including 15) on the main output.
 const signals = Array(34).fill('signal');
-obj('player','rustel.audio~ 16',264,242,[...signals,'','int'],{patching_rect:[264,242,464,22]});
+obj('player','rustel.player~ 16',264,242,[...signals,'','int'],{patching_rect:[264,242,464,22]});
 obj('phase','plugphasor~',397,36,['signal','list']);
 wire('phase','player');
 obj('clock','plugsync~',24,36,['int','int','int','float','list','float','float','int','int']);
@@ -52,8 +52,28 @@ signals.forEach((_,i)=>wire('player','out',i,i));
 obj('noteout','midiout',750,342,[]);
 wire('player','noteout',signals.length+1);
 obj('ready','live.thisdevice',705,36,['bang','int','int']);
-obj('init','t 1 b b',705,77,['int','bang','bang']);
+obj('init','t 1 b b b',705,77,['int','bang','bang','bang']);
 wire('ready','init');
+// Observe this Set's arrangement loop once the Live API is ready. The
+// right inlet selects the song, and the left outlet emits initial values
+// and subsequent changes. Positions and lengths are in quarter notes.
+obj('song','live.path live_set',824,77,['','','']);
+wire('init','song',3);
+['loop','loop_start','loop_length'].forEach((property,i)=>{
+    const y = 120 + 70*i;
+    const observer = obj('observe-'+property,'live.observer '+property,824,y,['',''],{numinlets:2});
+    wire('song',observer,0,1);
+    input(observer,property === 'loop' ? 'loop_enabled' : property,824,y+30);
+});
+// The editor belongs to this device. Hide it when the user changes
+// tracks. Defer the edit flush until the Live API notification returns.
+obj('track','live.path live_set view selected_track',760,458,['','','']);
+wire('init','track',3);
+obj('defer','deferlow',760,498);
+wire('track','defer',1);
+box('hide','message',[760,538,67,22],[''],{text:'collapse',numinlets:2});
+wire('defer','hide');
+wire('hide','player');
 obj('updates','qmetro 50',705,123,['bang'],{numinlets:2});
 wire('init','updates');
 box('poll','message',[705,171,43,22],[''],{text:'poll',numinlets:2});
@@ -62,7 +82,9 @@ wire('poll','player');
 
 const width = 666;
 const toggle = {parameter_type:2,parameter_enum:['Off','On'],parameter_mmax:1};
-param('play','Play','live.text',[544,39,54,19],1,toggle,{text:'Stop',texton:'Play',mode:1});
+const playRect = [544,39,54,19];
+const transport = {annotation:'Play or stop rustel. With Live stopped, preview starts at beat one.',text:'Play',texton:'Stop',mode:1};
+param('play','Play','live.text',playRect,1,toggle,{...transport,hidden:1});
 param('output','Output','live.dial',[602,69,58,58],-6,{parameter_unitstyle:4,parameter_mmin:-60,parameter_mmax:6});
 param('tail','Tail','live.dial',[542,69,58,58],100,{parameter_unitstyle:2,parameter_mmin:0,parameter_mmax:8001,parameter_exponent:2});
 param('sync','Sync','live.text',[604,39,54,19],1,toggle,{text:'Sync',texton:'Sync',mode:1});
@@ -73,6 +95,16 @@ param('route','Route','live.menu',[544,139,114,18],0,{parameter_type:2,parameter
     {numoutlets:3,outlettype:['','','float']});
 ['play','output','tail','sync','pattern','route'].forEach((id,i)=>input(id,id,18+115*i,180));
 
+// Audition while stopped without writing to the Play automation lane.
+box('preview','live.text',[544,625,54,19],['int',''],{
+    ...transport,varname:'preview',parameter_enable:0
+},playRect);
+// The engine owns audition state, including keyboard and panel actions.
+// A click requests one toggle regardless of the button's cached value.
+box('audition','message',[705,210,94,22],[''],{text:'report toggle',numinlets:2});
+wire('preview','audition');
+wire('audition','display');
+
 // The text editor is in front of the highlighted score only while editing.
 // The pattr blob is per instance and belongs to the Set.
 box('editor','textedit',[22,650,526,88],['','int','',''],{
@@ -82,8 +114,9 @@ box('editor','textedit',[22,650,526,88],['','int','',''],{
         textcolor:{expression:'themecolor.live_lcd_control_fg_alt'}}
 },[9,36,526,88]);
 box('display','v8ui',[22,424,532,156],['',''],{
-    filename:'rustel.js', textfile:{filename:'rustel.js',flags:0,embed:0,autowatch:1},
-    varname:'display',parameter_enable:0,border:0
+    filename:'rustel.score.js', textfile:{filename:'rustel.score.js',flags:0,embed:0,autowatch:1},
+    varname:'display',parameter_enable:0,border:0,
+    annotation:'Click a note to edit it. Drag the top edge to resize. Scroll longer patterns with the wheel. Press Esc to close.'
 },[6,6,532,156]);
 obj('scores','pattr scores @thru 2',640,645,['','',''],{
     varname:'scores',restore:[0],saved_object_attributes:{parameter_enable:1},
@@ -106,10 +139,10 @@ wire('read','display');
 
 const patcher = {
     fileversion:1, appversion:{major:9,minor:1,revision:5,architecture:'x64',modernui:1},
-    classnamespace:'box', rect:[60,60,960,780], openrect:[0,0,width,169],
+    classnamespace:'box', rect:[60,60,1030,780], openrect:[0,0,width,169],
     openinpresentation:1, devicewidth:width, default_fontsize:11.0, default_fontname:'Arial',
     title:'rustel', description:'A pattern instrument synchronized to Live.', tags:'instrument',
-    boxes, lines, parameters, dependency_cache:[{name:'rustel.audio~.mxo',type:'iLaX'},{name:'rustel.js',type:'TEXT',implicit:1}],
+    boxes, lines, parameters, dependency_cache:[{name:'rustel.player~.mxo',type:'iLaX'},{name:'rustel.score.js',type:'TEXT',implicit:1}],
     latency:0, project:{version:1, autoorganize:1, hideprojectwindow:1, showdependencies:1,
         autolocalize:0, contents:{patchers:{}}, layout:{}, searchpath:{}, amxdtype:1768515945,
         readonly:0, devpathtype:0,devpath:'.'}, autosave:0
@@ -128,4 +161,4 @@ const first = read('../external/live.rs').match(/const FIRST: &str = r#"(.*)"#;/
 if (logo.length !== 18 || !first) throw Error('Check the engine artwork and starter pattern');
 const ui = read('display.js').replace('/* LOGO */ null', JSON.stringify(logo))
     .replace('/* FIRST */ null', JSON.stringify(first));
-writeFileSync(resolve(output,'rustel.js'),ui);
+writeFileSync(resolve(output,'rustel.score.js'),ui);

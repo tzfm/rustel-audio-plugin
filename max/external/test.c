@@ -38,6 +38,109 @@ static double peak(double *v, long n) {
     return result;
 }
 
+static report status(harness *h) {
+    report r = {0};
+    rustel_report(h->bank, h->t.pattern, &r);
+    return r;
+}
+
+static void preview_check(harness *h) {
+    const transport saved = h->t;
+    enum { quarter = 19200, parked = 9 * quarter };
+    h->t.tempo = quarter;
+    h->t.play = h->t.sync = h->t.running = 0;
+    // The local audition ignores the automation gate and the parked beat.
+    rustel_preview(h->bank, 1);
+    block(h, parked, vector);
+    report r = status(h);
+    CHECK(r.running && r.previewing && !r.host_running && r.beat == 0.);
+    CHECK(r.tempo == 150. && peak(h->samples[0], vector) > .01);
+    rustel_preview(h->bank, 1);
+    for (int i = vector; i <= quarter; i += vector)
+        block(h, parked, vector);
+    CHECK(fabs(status(h).beat - 1.) < 1e-9);
+    CHECK(peak(h->samples[0], vector) > .01);
+    rustel_preview(h->bank, 0);
+    block(h, parked, vector);
+    r = status(h);
+    CHECK(!r.running && !r.previewing && r.tailing);
+    CHECK(peak(h->samples[0], vector) > .01);
+    // Repeating stop cuts the release with a click-safe 3 ms fade.
+    rustel_preview(h->bank, 0);
+    block(h, parked, vector);
+    block(h, parked, vector);
+    CHECK(peak(h->samples[0], 16) > 0. && peak(h->samples[0] + 16, vector - 16) == 0.);
+    CHECK(!status(h).tailing);
+    // Host takeover must not leak released preview audio into a muted bounce.
+    rustel_preview(h->bank, 1);
+    block(h, parked, vector);
+    CHECK(status(h).beat == 0.);
+    rustel_preview(h->bank, 0);
+    block(h, parked, vector);
+    h->t.running = h->t.sync = 1;
+    block(h, 0, vector);
+    r = status(h);
+    CHECK(r.host_running && !r.previewing && !r.running && !r.tailing);
+    CHECK(peak(h->samples[0], vector) == 0.);
+    rustel_preview(h->bank, 1);
+    block(h, vector, vector);
+    h->t.running = 0;
+    block(h, parked, vector);
+    CHECK(!status(h).running && peak(h->samples[0], vector) == 0.);
+    rustel_preview(h->bank, 1);
+    block(h, parked, vector);
+    h->t.running = h->t.play = 1;
+    block(h, parked, vector);
+    r = status(h);
+    CHECK(r.host_running && !r.previewing && r.running && r.beat == 9.);
+    CHECK(peak(h->samples[0], vector) > .01);
+    h->t = saved;
+    for (int i = 0; i < 40; ++i)
+        block(h, 0, vector);
+    CHECK(!status(h).running && peak(h->samples[0], vector) == 0.);
+    puts("Stopped preview, restart, tail cut, muted bounce and Live takeover passed.");
+}
+
+// Ramp the tempo with one-vector-late BPM messages and jitter the phase.
+// A seek would cut the sustained voice and retrigger MIDI note chasing.
+static void tempo_check(harness *h) {
+    const transport saved = h->t;
+    double phase[vector], *outs[] = {h->samples[0], h->samples[1]};
+    double beat = 0., span = 64. / 24000., previous_bpm = 120.;
+    h->t.running = 1;
+    h->t.pattern = 6;
+    int notes = 0;
+    for (int i = 0; i < 4096; ++i) {
+        const int n = i % 7 == 5 ? 128 : 64;
+        const double bpm = i < 37 ? 120. : i < 50 ? 120. + (i - 37) * 30. / 13.
+            : i < 111 ? 150. : i < 129 ? 150. - (i - 111) * 30. / 18. : 120.;
+        const double step = bpm / (rate * 60.);
+        h->t.tempo = previous_bpm;
+        h->t.beat = beat - span;
+        previous_bpm = bpm;
+        span = n * step;
+        const double jitter = i % 73 == 55 ? (i % 2 ? .97 : -.97) * span : 0.;
+        for (int j = 0; j < n; ++j) {
+            phase[j] = fmod(beat + jitter + j * step, 1.);
+            if (beat > .5 && fabs(beat - round(beat)) <= span * .82)
+                phase[j] = 1.000000000000003;
+        }
+        CHECK(rustel_render(h->audio, &h->t, phase, outs, 2, n) >= 0);
+        CHECK(fabs(status(h).beat - beat) < step * .001);
+        CHECK(peak(outs[0], n) > .0001);
+        int on = 0, byte;
+        while ((byte = rustel_midi_out(h->bank)) >= 0)
+            on += byte == 0x91;
+        CHECK(on == (notes * .25 <= beat + (n - 1 + 1e-6) * step));
+        notes += on;
+        beat += span;
+    }
+    h->t = saved;
+    block(h, 0, vector);
+    while (rustel_midi_out(h->bank) >= 0) {}
+    printf("120 to 150 to 120 BPM: sustained audio and all %d MIDI attacks stayed on grid.\n", notes);
+}
+
 static void clock_check(harness *h, int bpm) {
     const int quarter = rate * 60 / bpm;
     h->t.tempo = quarter;
@@ -61,14 +164,21 @@ static void clock_check(harness *h, int bpm) {
         }
     }
     CHECK(attacks == 4);
-    report state = {0};
-    rustel_report(h->bank, 1, &state);
+    report state = status(h);
+    // The first poll consumes the peak. Highlight metadata is published
+    // under a nonblocking lock, so the UI may get it on a later poll.
+    const float orbit = state.meters[1];
+    CHECK(orbit > .01);
+    const struct timespec poll = {.tv_nsec = 1000000};
+    for (int i = 0; i < 50 && !state.error[0] && !state.count; ++i) {
+        nanosleep(&poll, NULL);
+        state = status(h);
+    }
     CHECK(!state.error[0] && state.running && state.count > 0);
-    CHECK(state.meters[1] > .01);
     CHECK(fabs(state.tempo - bpm) < .001);
     CHECK(state.beat > 3.9 && state.beat < 4.);
     printf("%d BPM: 4 attacks spaced by %d samples, highlighted, orbit 1 peak %.4f\n",
-            bpm, quarter, state.meters[1]);
+            bpm, quarter, orbit);
 }
 
 static void phasor_check(harness *h) {
@@ -128,6 +238,54 @@ static void restart_check(harness *h, int bpm) {
     printf("%d BPM: export and freeze retained the first attack after stopping.\n", bpm);
 }
 
+// After a tempo change the loop can wrap partway through a 64-frame
+// vector. Live sends the new PPQ on the following vector. Compare the
+// full attack against a normal start, including both subsequent vectors.
+static void loop_check(harness *h) {
+    enum { n = 64, quarter = rate / 2 };
+    const transport saved = h->t;
+    const int overruns[] = {1, 13, 25, 63};
+    double phase[n], *outs[] = {h->samples[0], h->samples[1]};
+    for (int pass = 0; pass < 2; ++pass) {
+        // The second loop returns to G3 instead of the C3 at its end.
+        const int start = pass ? 5 : 0, length = pass ? 7 : 8;
+        double attack[3 * n];
+        h->t.tempo = quarter;
+        h->t.loop_enabled = 0;
+        for (int i = 0; i < 3; ++i) {
+            block(h, start * quarter + i * n, n);
+            memcpy(attack + i * n, outs[0], n * sizeof(double));
+        }
+        CHECK(peak(attack, n) > .01);
+        h->t.tempo = 120.;
+        h->t.loop_enabled = 1;
+        h->t.loop_start = start;
+        h->t.loop_length = length;
+        for (size_t i = 0; i < sizeof overruns / sizeof *overruns; ++i) {
+            // Two complete vectors establish the fractional beat before
+            // the crossing, including the one-sample-before case.
+            for (int v = -3; v <= 1; ++v) {
+                const int frame = v * n + overruns[i];
+                const int base = frame < 0 ? start + length : start;
+                h->t.beat = base + (double)(frame - n) / quarter;
+                for (int j = 0; j < n; ++j)
+                    phase[j] = fmod(base + (double)(frame + j) / quarter, 1.);
+                CHECK(rustel_render(h->audio, &h->t, phase, outs, 2, n) >= 0);
+                for (int j = 0; j < n; ++j) {
+                    const int at = frame + j;
+                    CHECK(fabs(outs[0][j] - (at < 0 ? 0. : attack[at])) < 1e-6);
+                }
+                if (frame >= 0) {
+                    CHECK(fabs(status(h).beat - start - (double)frame / quarter) < 1e-9);
+                    CHECK(peak(outs[0], n) > .01);
+                }
+            }
+        }
+    }
+    h->t = saved;
+    puts("Loop starts at beats 0 and 5 retained attacks across 1, 13, 25 and 63 frame overruns.");
+}
+
 static void seek_check(harness *h) {
     // PPQ can arrive one vector late. Use the phase signal across the beat.
     double phase[vector], *outs[] = {h->samples[0], h->samples[1]};
@@ -152,7 +310,8 @@ static void edit_check(harness *h) {
     // Use a slot that was empty at DSP setup and a distinct, isolated stem.
     rustel_code(h->bank, 4, "note(\"c4*4\").s(\"sine\").orbit(5)");
     for (int i = 0; i < 160; ++i) {
-        block(h, 0, vector);
+        // Seek to successive quarter notes while waiting for the edit.
+        block(h, (i % 4) * 24000, vector);
         if (peak(h->samples[12], vector) > .01) {
             report r = {0};
             rustel_report(h->bank, 4, &r);
@@ -204,16 +363,24 @@ int main(void) {
     CHECK(h.bank);
     rustel_code(h.bank, 2, "note(\"c4*4\").s(\"sine\").orbit(15).gain(.3)");
     rustel_code(h.bank, 3, "note(\"c3*4\").midichan(2).midi(\"Instrument\")");
+    rustel_code(h.bank, 6, "$: note(\"c3*4\").s(\"sine\").sustain(1).gain(.3)\n"
+                            "$: note(\"c3*16\").midichan(2).midi(\"Instrument\")");
     h.audio = rustel_prepare(h.bank, rate, vector);
     CHECK(h.audio);
     block(&h, 0, vector);
     CHECK(peak(h.samples[0], vector) == 0.);
+    preview_check(&h);
+    tempo_check(&h);
     clock_check(&h, 120);
     clock_check(&h, 150);
     restart_check(&h, 120);
     restart_check(&h, 150);
     phasor_check(&h);
+    loop_check(&h);
     seek_check(&h);
+    h.t.running = 0;
+    block(&h, 0, vector);
+    h.t.running = 1;
     h.t.pattern = 2;
     h.t.route = 16;
     block(&h, 0, vector);

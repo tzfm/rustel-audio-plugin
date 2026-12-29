@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")/../.."
 out=${1:-target/ableton-live}
-name=rustel.audio~
+name=rustel.player~
 sdk=target/max-sdk-base
 commit=c03a2922a2a8ff149165a1e2ea134e9321d6e202
 mkdir -p "$out"
@@ -17,6 +17,7 @@ test "$(git -C "$sdk" rev-parse HEAD)" = "$commit"
 mx="$sdk/c74support/max-includes"
 msp="$sdk/c74support/msp-includes"
 clang -std=c11 -Wall -O2 -I "$mx" -I "$msp" -c max/external/host.c -o "$out/host.o"
+clang -fobjc-arc -Wall -O2 -c max/external/panel.m -o "$out/panel.o"
 if ! cargo rustc --profile local --locked --lib --crate-type staticlib -- \
     --cfg rustel_max --print native-static-libs >"$out/static.log" 2>&1; then
     cat "$out/static.log" >&2
@@ -31,17 +32,17 @@ mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp LICENSE .rustel/NOTICE.md licenses/nice-plug.txt "$bundle/Contents/Resources/"
 cp "$sdk/LICENSE.md" "$bundle/Contents/Resources/max-sdk-license.md"
 clang -bundle -Wl,-dead_strip -Wl,-exported_symbol,_ext_main \
-    "$out/host.o" target/local/librustel_plugin.a -F "$msp" -framework MaxAudioAPI $libs \
+    "$out/host.o" "$out/panel.o" -framework AppKit target/local/librustel_plugin.a -F "$msp" -framework MaxAudioAPI $libs \
     $(cat "$mx/c74_linker_flags.txt") -o "$bundle/Contents/MacOS/$name"
 plist="$bundle/Contents/Info.plist"
 plutil -create xml1 "$plist"
-plutil -insert CFBundleIdentifier -string com.tzfm.rustel.audio "$plist"
+plutil -insert CFBundleIdentifier -string com.tzfm.rustel.player "$plist"
 plutil -insert CFBundleName -string "$name" "$plist"
 plutil -insert CFBundleExecutable -string "$name" "$plist"
 plutil -insert CFBundlePackageType -string iLaX "$plist"
 plutil -insert CFBundleSignature -string max2 "$plist"
-plutil -insert CFBundleShortVersionString -string 1.0.0 "$plist"
-plutil -insert CFBundleVersion -string 1 "$plist"
+plutil -insert CFBundleShortVersionString -string 1.1.0 "$plist"
+plutil -insert CFBundleVersion -string 2 "$plist"
 codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"
 if [ -e "$out/$name.mxo" ]; then

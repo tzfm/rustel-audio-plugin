@@ -14,7 +14,10 @@ use std::{
     ffi::{CStr, c_char, c_long},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr, slice,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicI8, Ordering},
+    },
 };
 
 const FIRST: &str = r#"note("c3 g3 eb4 bb3").s("triangle").decay(.22).sustain(0).gain(.4)"#;
@@ -22,6 +25,7 @@ const FIRST: &str = r#"note("c3 g3 eb4 bb3").s("triangle").decay(.22).sustain(0)
 struct Bank {
     params: Arc<Controls>,
     monitor: Arc<Monitor>,
+    preview: AtomicI8,
     input: ArrayQueue<u8>,
     output: ArrayQueue<u8>,
 }
@@ -37,6 +41,9 @@ struct Block {
     play: i32,
     sync: i32,
     route: i32,
+    loop_start: f64,
+    loop_length: f64,
+    loop_enabled: i32,
 }
 
 #[repr(C)]
@@ -44,6 +51,9 @@ struct Report {
     beat: f64,
     tempo: f64,
     running: i32,
+    host_running: i32,
+    previewing: i32,
+    tailing: i32,
     count: i32,
     meters: [f32; MAX_ORBITS],
     ranges: [i32; 128],
@@ -66,6 +76,7 @@ extern "C" fn rustel_new() -> *mut Arc<Bank> {
         Box::into_raw(Box::new(Arc::new(Bank {
             params,
             monitor: Arc::default(),
+            preview: AtomicI8::default(),
             input: ArrayQueue::new(8192),
             output: ArrayQueue::new(8192),
         })))
@@ -106,6 +117,9 @@ extern "C" fn rustel_report(bank: &Arc<Bank>, index: c_long, out: &mut Report) {
     out.beat = cycle * 4.;
     out.tempo = monitor.tempo();
     out.running = monitor.running.load(Ordering::Relaxed) as i32;
+    out.host_running = monitor.host_active() as i32;
+    out.previewing = monitor.previewing() as i32;
+    out.tailing = monitor.tailing() as i32;
     for (meter, peak) in out.meters.iter_mut().zip(&monitor.orbits) {
         *meter = f32::from_bits(peak.swap(0, Ordering::Relaxed));
     }
@@ -130,6 +144,14 @@ extern "C" fn rustel_report(bank: &Arc<Bank>, index: c_long, out: &mut Report) {
             out.count += 2;
         }
     }
+}
+
+// A one-shot command, never a stored parameter. Consume it on the next
+// vector so that a simultaneous host start always wins.
+#[unsafe(no_mangle)]
+extern "C" fn rustel_preview(bank: &Arc<Bank>, start: i32) {
+    bank.preview
+        .store(if start != 0 { 1 } else { -1 }, Ordering::Relaxed);
 }
 
 #[unsafe(no_mangle)]
@@ -277,12 +299,35 @@ impl Ports {
 #[derive(Default)]
 struct BeatClock {
     next: Option<f64>,
+    span: f64,
+    seconds: f64,
     ppq: f64,
 }
 
 impl BeatClock {
+    // Live can deliver the tempo message one vector after the signal has
+    // changed speed. Trust a consistent phase ramp for that vector only.
+    fn tempo(phase: &[f64], rate: f64, reported: f64) -> f64 {
+        if phase.len() < 3 {
+            return reported;
+        }
+        let first = (phase[1] - phase[0]).rem_euclid(1.);
+        let step = (phase[phase.len() - 1] - phase[0]).rem_euclid(1.) / (phase.len() - 1) as f64;
+        let bpm = step * 60. * rate;
+        if (step - first).abs() < 1e-9
+            && (20.0..=999.).contains(&bpm)
+            && (bpm - reported).abs() > 1e-5
+        {
+            (bpm * 1e6).round() / 1e6
+        } else {
+            reported
+        }
+    }
+
     fn advance(&mut self, block: &Block, phase: &[f64], time: &mut Transport, bpm: f64) {
-        let step = bpm / 60. / f64::from(time.sample_rate);
+        let rate = f64::from(time.sample_rate);
+        let bpm = Self::tempo(phase, rate, bpm);
+        let step = bpm / 60. / rate;
         let start = phase[0];
         let moving = phase.last().is_some_and(|&last| last != start);
         let running = moving || block.running != 0;
@@ -294,23 +339,35 @@ impl BeatClock {
             block.beat
         };
         let vector = phase.len() as f64 * step;
-        let phase_beat = (hint - start).round() + start;
-        // Export and freeze can start with the previous stopped phase.
-        // PPQ is valid on that first vector but one vector late. During
-        // playback, a flat 1 at a quarter note is a valid beat boundary.
-        let measured = if running && !moving && previous.is_none() {
-            block.beat + vector
-        } else if moving || (running && (phase_beat - hint).abs() <= 2. * vector) {
-            phase_beat
+        // A flat phasor can hold the last stopped position during export
+        // and freeze. On starts and seeks, PPQ is valid one vector late.
+        let measured = if moving {
+            (hint - start).round() + start
+        } else if running {
+            hint + vector
         } else {
-            hint
+            block.beat
         };
-        let beat = match previous {
-            Some(next) if (measured - next).abs() <= 2. * step => next,
-            _ if (measured - measured.round()).abs() <= 1.5 * step => measured.round(),
-            _ => measured,
+        // A held ramp at a fractional beat boundary can be off by a
+        // complete vector. Treating it as a seek resets sounding voices.
+        // Cover one vector of phase jitter and one of PPQ latency.
+        let tolerance = 2. * self.span.max(vector);
+        let (beat, seconds) = match previous {
+            Some(next) if running && (measured - next).abs() <= tolerance => (next, self.seconds),
+            _ => {
+                let beat = if (measured - measured.round()).abs() <= 1.5 * step {
+                    measured.round()
+                } else {
+                    measured
+                };
+                (beat, beat * 60. / bpm)
+            }
         };
+        // With Sync off the engine uses elapsed seconds, independent of BPM.
+        time.pos_seconds = Some(seconds);
+        self.seconds = seconds + phase.len() as f64 / rate;
         self.ppq = block.beat;
+        self.span = vector;
         self.next = running.then_some(beat + vector);
         time.playing = running;
         time.pos_beats = Some(beat);
@@ -326,6 +383,7 @@ struct Audio {
     midi: Midi,
     ports: Ports,
     gain: f32,
+    preview_tail: bool,
     failed: bool,
 }
 
@@ -350,6 +408,7 @@ impl Audio {
             midi: Midi::default(),
             ports: Ports::new(capacity),
             gain: -6.,
+            preview_tail: false,
             failed: false,
         })
     }
@@ -369,6 +428,27 @@ impl Audio {
         };
         self.clock.advance(block, phase, time, bpm);
         let bank = &self.bank;
+        let monitor = &bank.monitor;
+        let request = bank.preview.swap(0, Ordering::Relaxed);
+        // An audition release must not bleed into a muted export.
+        if self.preview_tail && (time.playing || !monitor.tailing()) {
+            if time.playing && monitor.tailing() {
+                self.player.reset();
+            }
+            self.preview_tail = false;
+        }
+        if request != 0 && !time.playing {
+            monitor.transport(false, true);
+            match request {
+                1 if !monitor.previewing() => monitor.toggle_preview(),
+                -1 if monitor.previewing() => {
+                    monitor.cancel_preview();
+                    self.preview_tail = true;
+                }
+                -1 if monitor.tailing() => monitor.cut_tail(),
+                _ => {}
+            }
+        }
         if block.output as f32 != self.gain {
             self.gain = block.output as f32;
             bank.params
@@ -376,15 +456,50 @@ impl Audio {
                 .smoothed
                 .set_target(time.sample_rate, self.gain);
         }
+        // Live reports a wrap only on the vector *after* crossing the
+        // boundary. If the downbeat falls inside this vector, scheduling it
+        // against the old timeline and resetting next vector chops the note.
+        // Split at the first sample belonging to the new loop iteration.
+        if time.playing && block.sync != 0 && block.loop_enabled != 0 {
+            let step = time.tempo.unwrap_or(bpm) / (60. * rate);
+            let start = time.pos_beats.unwrap_or_default();
+            let remaining = block.loop_start + block.loop_length - start;
+            let split = (remaining / step - 1e-6).ceil() as usize;
+            if remaining > 0.
+                && split < phase.len()
+                && block.loop_length > step * phase.len() as f64
+            {
+                if split > 0 {
+                    self.segment(block, outputs, 0, split)?;
+                }
+                let wrapped = block.loop_start + (split as f64 * step - remaining).max(0.);
+                self.time.pos_beats = Some(wrapped);
+                self.clock.next = Some(wrapped + (phase.len() - split) as f64 * step);
+                return self.segment(block, outputs, split, phase.len() - split);
+            }
+        }
+        self.segment(block, outputs, 0, phase.len())
+    }
+
+    fn segment(
+        &mut self,
+        block: &Block,
+        outputs: &[*mut f64],
+        offset: usize,
+        frames: usize,
+    ) -> Result<(), &'static str> {
+        let time = &self.time;
+        let bank = &self.bank;
+        let monitor = &bank.monitor;
         let performance = Performance {
             slot: slot(block.pattern.into()),
             play: block.play != 0,
-            sync: block.sync != 0,
+            sync: block.sync != 0 || (!time.playing && monitor.previewing()),
             tail: block.tail as f32,
         };
         let (mix, orbits) = self
             .ports
-            .bind(phase.len())
+            .bind(frames)
             .split_first_mut()
             .ok_or("missing audio")?;
         for channel in mix.as_slice() {
@@ -417,7 +532,7 @@ impl Audio {
             for (channel, &pointer) in audio.as_slice_immutable().iter().zip(pair) {
                 // SAFETY: Max supplies a writable signal vector for each outlet.
                 // Write one at a time in case disconnected outputs share memory.
-                let output = unsafe { slice::from_raw_parts_mut(pointer, phase.len()) };
+                let output = unsafe { slice::from_raw_parts_mut(pointer.add(offset), frames) };
                 for (x, &y) in output.iter_mut().zip(channel.iter()) {
                     *x = f64::from(y);
                 }
@@ -441,7 +556,9 @@ extern "C" fn rustel_prepare(bank: &Arc<Bank>, rate: f64, frames: c_long) -> *mu
 extern "C" fn rustel_release(audio: *mut Audio) {
     if !audio.is_null() {
         // SAFETY: called with the active DSP handle after MSP has stopped it.
-        unsafe { drop(Box::from_raw(audio)) };
+        let audio = unsafe { Box::from_raw(audio) };
+        audio.bank.preview.store(0, Ordering::Relaxed);
+        audio.bank.monitor.stop();
     }
 }
 

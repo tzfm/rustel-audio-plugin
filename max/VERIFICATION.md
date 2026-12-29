@@ -16,6 +16,43 @@ Tested locally on an Apple M1 Max running native arm64 Live 12 Suite 12.4.6 with
 
 The generator stays active as long as Live runs and Play is enabled. Live's freeze file included additional tail audio, with signal on all 168 quarter notes. Use a fixed render length or automate Play off to bound the phrase.
 
+## Preview and editor
+
+In Live with development builds, local preview played at the −6 dB Output setting while Live's transport stayed stopped. Stop returned the track to silence. **⌘ Return** started and stopped preview from the editor.
+
+Pasted 29 lines into the resizable editor and scrolled with the wheel. The caret stayed on line 29. In Device View, the wheel scrolled the compact score. Clicking a visible character opened the editor at the expected position, line 4, column 7.
+
+In native callback tests, preview started at beat zero while the simulated host was parked at beat nine. Host playback took over at beat nine. During a release, a second Stop faded the tail out over 3 ms. A simulated export with Play disabled stayed silent even when it began during the preview tail.
+
+### Resizable editor above Device View
+
+The final editor uses a borderless AppKit panel above the device. Its top edge changes the editor height. The area underneath remains part of Live's existing window. [Max for Live fixes the device height at 169 pixels](https://docs.cycling74.com/userguide/m4l/live_userinterfaces/).
+
+Tested the panel offscreen in both palettes with a simulated parent window. The bottom edge stayed fixed over heights of 180–520 points and widths of 550–1,260 points. Checked UTF-8 highlighting on a 120-line score, manual scrolling through a slot change, wrapping, zoom to 32 points, undo and flushing the correct draft when changing slots. The compact display passed eleven Node tests, including caret placement and scroll handling. The earlier in-Live editor tests preceded the change to a borderless panel. Actual positioning, mouse dragging and track changes in Live remain to be checked.
+
+## Tempo changes and loop boundaries
+
+Used the same three parts for the Live exports and loop trace, with a locally cached hi-hat sample.
+
+```js
+$: note("c3 g3 eb4 bb3").s("triangle").decay(.22).sustain(0).gain(.4)
+$: s("sbd*4")
+$: s("hh*16")
+```
+
+**Live exports with looping off.** Rendered 24 bars at a fixed 120 BPM and with a 120 → 147 → 120 BPM ramp. The ramp exports before and after the clock change each contained 2,270,516 stereo frames, compared with 2,304,000 at fixed tempo. The final 18 bars of all three renders had no silent sixteenth notes or silent 64-frame blocks in the left channel. Neither ramp export reproduced the recurring cut. These exports did not exercise a loop boundary.
+
+**Live playback with looping on.** Captured 38,000 blocks of 64 frames across 12 wraps of a two-bar loop on a development build. Changing 120 → 121 → 120 BPM moved the downbeat inside a block. Live reported the wrap on the next block, and the bridge reset a note that had already started. Three wraps cut off the attack, including two after returning to 120. The cuts stopped after restarting at the beginning.
+
+**Offline replay of that trace.** The original bridge reproduced the captured left-channel peak, first sample and last sample of every block exactly. The revised bridge splits the block at the loop boundary. The replay compared each wrap to continuous playback. It counted a lost attack when the block fell below a peak of 0.00001 while the control exceeded 0.01. A hard cut meant a jump greater than 0.15 between consecutive left-channel samples at the reported wrap while the control stayed below 0.15. Values are in full-scale units.
+
+| Replay | Lost attacks | Hard cuts | Largest jump |
+| --- | ---: | ---: | ---: |
+| Original | 3 | 3 | 0.35673 |
+| With block splitting | 0 | 0 | 0.01661 |
+
+The revised loop handling has only been checked offline so far. The replay supplied the loop start and length directly. A fresh Live session is still needed to verify the device receives them during playback.
+
 ## Routing
 
 - Armed the instrument and played Live's computer MIDI keyboard while transport was stopped. The track produced audio.
@@ -24,8 +61,10 @@ The generator stays active as long as Live runs and Play is enabled. Live's free
 
 ## Regressions and limits
 
-Live revealed a phasor held at beat boundaries, delayed beat reports and a stale phase on restart. The native tests replay these cases, verify seek and loop behavior, measure a 100 ms tail, check MIDI note-on/off and compare two accelerated eight-bar renders across engine instances. Six Node tests check the generated patch and display behavior with a simulated Max UI.
+Live revealed a phasor held at beat boundaries, delayed beat reports and a stale phase on restart. The native tests replay these cases, verify seeks, measure a 100 ms tail, check MIDI note-on/off and compare two accelerated eight-bar renders across engine instances. With delayed tempo reports during a simulated 120 → 150 → 120 BPM change, audio sustained and all 51 MIDI attacks stayed on the grid. Loops starting at beats 0 and 5 retained their attacks with 1, 13, 25 or 63 frames left in the block after the wrap.
+
+In separate 13-second callback tests, the three-part pattern above produced identical left-channel samples to clean timing controls under five simulated timing disturbances, including held phases and late tempo reports. Repeating the tests without the hi-hat gave the same result. Node tests check the generated patch and simulate Max UI interactions, including scrolling and cursor placement across wrapped text and Unicode.
 
 A separate VST3 host probe matched the original parameters, audio on all 17 stereo pairs, onsets and state round trips. The VST3 did not expose the applied source and event ranges needed for the inline editor, so the device directly hosts the shared rustel engine.
 
-Coverage is limited to the tested Mac and built-in synth patterns. Edits compile asynchronously. Wait for the new pattern to play before freezing or exporting. The bridge uses the engine's real-time lookahead during faster-than-real-time rendering. Very long or dense renders and uncached sample packs remain unverified. The Max instrument takes MIDI input and does not expose the VST3's audio inputs.
+Coverage is limited to the tested Mac, built-in synths and a cached hi-hat sample. Edits compile asynchronously. Wait for the new pattern to play before freezing or exporting. The bridge uses the engine's real-time lookahead during faster-than-real-time rendering. Very long or dense renders and uncached sample packs remain unverified. The Max instrument takes MIDI input and does not expose the VST3's audio inputs.
