@@ -5,15 +5,9 @@ set -eu
 cd "$(dirname "$0")/../.."
 out=${1:-target/ableton-live}
 name=rustel.player~
-sdk=target/max-sdk-base
-commit=c03a2922a2a8ff149165a1e2ea134e9321d6e202
 mkdir -p "$out"
-if [ ! -d "$sdk/.git" ]; then
-    git init -q "$sdk"
-    git -C "$sdk" fetch -q --depth=1 https://github.com/Cycling74/max-sdk-base.git "$commit"
-    git -C "$sdk" checkout -q --detach "$commit"
-fi
-test "$(git -C "$sdk" rev-parse HEAD)" = "$commit"
+sh max/external/sdk.sh
+sdk=target/max-sdk-base
 mx="$sdk/c74support/max-includes"
 msp="$sdk/c74support/msp-includes"
 clang -std=c11 -Wall -O2 -I "$mx" -I "$msp" -c max/external/host.c -o "$out/host.o"

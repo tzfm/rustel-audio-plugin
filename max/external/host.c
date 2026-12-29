@@ -4,6 +4,7 @@
 #include "ext_obex.h"
 #include "z_dsp.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -73,10 +74,18 @@ static void editor_send(void *owner, const char *name, long slot, const char *te
     outlet_anything(x->status_out, gensym(name), text ? 2 : slot ? 1 : 0, a);
 }
 
+// Max atoms are 64-bit on Win64, but C long is 32-bit there.
+static long slot_number(t_atom *arg) {
+    const t_atom_long slot = atom_getlong(arg);
+    return slot >= 1 && slot <= 16 ? (long)slot : 0;
+}
+
 static void expand(instrument *x, t_symbol *selector, long argc, t_atom *argv) {
     if (argc < 12) return;
-    long slot = atom_getlong(argv);
-    if (slot < 1 || slot > 16) return;
+    const long slot = slot_number(argv);
+    if (!slot) return;
+    const t_atom_long offset = atom_getlong(argv + 1);
+    const long caret = (long)CLAMP(offset, -1, LONG_MAX);
     double rgb[9];
     for (int i = 0; i < 9; ++i)
         rgb[i] = atom_getfloat(argv + i + 2);
@@ -84,7 +93,7 @@ static void expand(instrument *x, t_symbol *selector, long argc, t_atom *argv) {
     // previous source. Keep the newer text (and its undo history).
     int edited = editor_poll(x->editor, slot, NULL, x, editor_send);
     const char *source = argc > 12 ? atom_getsym(argv + 12)->s_name : "";
-    x->editor = editor_open(x->editor, slot, atom_getlong(argv + 1), rgb, edited ? NULL : source,
+    x->editor = editor_open(x->editor, slot, caret, rgb, edited ? NULL : source,
                             atom_getfloat(argv + 11));
     if (!x->editor) object_error((t_object *)x, "could not open the rustel editor");
 }
@@ -96,9 +105,11 @@ static void collapse(instrument *x) {
 
 static void code(instrument *x, t_symbol *selector, long argc, t_atom *argv) {
     if (argc == 1 || (argc == 2 && atom_gettype(argv + 1) == A_SYM)) {
+        const long slot = slot_number(argv);
+        if (!slot) return;
         const char *source = argc == 1 ? "" : atom_getsym(argv + 1)->s_name;
-        rustel_code(x->bank, atom_getlong(argv), source);
-        editor_sync(x->editor, atom_getlong(argv), source);
+        rustel_code(x->bank, slot, source);
+        editor_sync(x->editor, slot, source);
     } else {
         object_error((t_object *)x, "code needs a slot and one text symbol");
     }

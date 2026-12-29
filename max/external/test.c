@@ -5,7 +5,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <time.h>
+#endif
+
+static void sleep_ms(unsigned ms) {
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    const struct timespec delay = {ms / 1000, (ms % 1000) * 1000000L};
+    nanosleep(&delay, NULL);
+#endif
+}
 
 #define CHECK(condition) do { if (!(condition)) { \
     fprintf(stderr, "%d: failed %s\n", __LINE__, #condition); exit(1); \
@@ -169,9 +182,8 @@ static void clock_check(harness *h, int bpm) {
     // under a nonblocking lock, so the UI may get it on a later poll.
     const float orbit = state.meters[1];
     CHECK(orbit > .01);
-    const struct timespec poll = {.tv_nsec = 1000000};
     for (int i = 0; i < 50 && !state.error[0] && !state.count; ++i) {
-        nanosleep(&poll, NULL);
+        sleep_ms(1);
         state = status(h);
     }
     CHECK(!state.error[0] && state.running && state.count > 0);
@@ -304,7 +316,6 @@ static void seek_check(harness *h) {
 }
 
 static void edit_check(harness *h) {
-    const struct timespec poll = {0, 25000000};
     h->t.pattern = 4;
     h->t.play = h->t.running = 1;
     // Use a slot that was empty at DSP setup and a distinct, isolated stem.
@@ -320,7 +331,7 @@ static void edit_check(harness *h) {
                 return;
             }
         }
-        nanosleep(&poll, NULL);
+        sleep_ms(25);
     }
     CHECK(0 && "timed out waiting for the edited pattern");
 }

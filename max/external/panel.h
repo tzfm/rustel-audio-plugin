@@ -1,6 +1,10 @@
 #pragma once
 #include "bridge.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 // Only call from the low priority UI queue. No editor is allocated until
 // the user expands a score. Events are delivered back to the owning patch.
 typedef void (*editor_event)(void *, const char *, long, const char *);
@@ -11,3 +15,7 @@ int editor_poll(void *editor, long slot, const report *info, void *owner, editor
 int editor_visible(void *editor);
 void editor_close(void *editor);
 void editor_free(void *editor);
+
+#ifdef __cplusplus
+}
+#endif

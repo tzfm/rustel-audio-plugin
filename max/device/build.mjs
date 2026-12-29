@@ -4,6 +4,14 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const output = resolve(process.argv[2] || fileURLToPath(new URL('../../target/ableton-live', import.meta.url)));
+const platform = process.argv[3] ?? (process.platform === 'win32' ? 'windows-x64' : 'macos-arm64');
+// External file types follow https://docs.cycling74.com/userguide/filetypes/
+const players = {
+    'macos-arm64': {name:'rustel.player~.mxo', type:'iLaX'},
+    'windows-x64': {name:'rustel.player~.mxe64', type:'mx64'}
+};
+if (!Object.hasOwn(players, platform)) throw Error('Unsupported Max device platform ' + platform);
+
 const boxes = [], lines = [], parameters = {};
 function box(id, maxclass, rect, outlets, attrs = {}, presentation) {
     const b = { id, maxclass, numinlets: 1, numoutlets: outlets.length,
@@ -142,7 +150,7 @@ const patcher = {
     classnamespace:'box', rect:[60,60,1030,780], openrect:[0,0,width,169],
     openinpresentation:1, devicewidth:width, default_fontsize:11.0, default_fontname:'Arial',
     title:'rustel', description:'A pattern instrument synchronized to Live.', tags:'instrument',
-    boxes, lines, parameters, dependency_cache:[{name:'rustel.player~.mxo',type:'iLaX'},{name:'rustel.score.js',type:'TEXT',implicit:1}],
+    boxes, lines, parameters, dependency_cache:[players[platform],{name:'rustel.score.js',type:'TEXT',implicit:1}],
     latency:0, project:{version:1, autoorganize:1, hideprojectwindow:1, showdependencies:1,
         autolocalize:0, contents:{patchers:{}}, layout:{}, searchpath:{}, amxdtype:1768515945,
         readonly:0, devpathtype:0,devpath:'.'}, autosave:0

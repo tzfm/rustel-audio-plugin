@@ -19,6 +19,10 @@ typedef struct {
     char error[512];
 } report;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 extern rustel_bank *rustel_new(void);
 extern void rustel_free(rustel_bank *);
 extern rustel_audio *rustel_prepare(rustel_bank *, double, long);
@@ -29,3 +33,7 @@ extern void rustel_preview(rustel_bank *, int32_t);
 extern void rustel_midi(rustel_bank *, unsigned char);
 extern int rustel_midi_out(rustel_bank *);
 extern void rustel_report(rustel_bank *, long, report *);
+
+#ifdef __cplusplus
+}
+#endif

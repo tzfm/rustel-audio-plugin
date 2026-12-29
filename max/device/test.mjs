@@ -7,12 +7,13 @@ import {join} from 'node:path';
 import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {runInNewContext} from 'node:vm';
+import {gunzipSync} from 'node:zlib';
 
-function build() {
+function build(...args) {
     const dir = mkdtempSync(join(tmpdir(), 'rustel device '));
     try {
         const script = fileURLToPath(new URL('build.mjs', import.meta.url));
-        execFileSync(process.execPath, [script, dir], {cwd: dir});
+        execFileSync(process.execPath, [script, dir, ...args], {cwd: dir, stdio: 'pipe'});
         return {
             device: readFileSync(join(dir, 'rustel.amxd')),
             display: readFileSync(join(dir, 'rustel.score.js'), 'utf8')
@@ -22,6 +23,34 @@ function build() {
     }
 }
 const {device, display} = build();
+
+test('both platforms use the same relative device and score with the native Max external', () => {
+    const mac = build('macos-arm64');
+    const windows = build('windows-x64');
+    assert.deepEqual(device, process.platform === 'win32' ? windows.device : mac.device);
+    const score = {name: 'rustel.score.js', type: 'TEXT', implicit: 1};
+    function patch({device, display: script}, player) {
+        assert.equal(script, display);
+        assert.equal(device.readUInt32LE(28), device.length - 32);
+        const {patcher: {dependency_cache, ...patcher}} = JSON.parse(device.subarray(32, -1));
+        assert.deepEqual(dependency_cache, [player, score]);
+        return patcher;
+    }
+    assert.deepEqual(
+        patch(mac, {name: 'rustel.player~.mxo', type: 'iLaX'}),
+        patch(windows, {name: 'rustel.player~.mxe64', type: 'mx64'})
+    );
+    const example = readFileSync(new URL('../example/rustel Example.als', import.meta.url));
+    const xml = gunzipSync(example).toString('utf8');
+    const reference = xml.match(/<MxPatchRef\b.*?<\/MxPatchRef>/s)?.[0] ?? '';
+    assert.match(reference, /<RelativePathType Value="3"/);
+    assert.match(reference, /<RelativePath Value="Devices\/rustel\.amxd"/);
+    assert.match(reference, /<Path Value=""/);
+});
+
+test('an unknown target cannot silently package the wrong external', () => {
+    assert.throws(() => build('windows-x86'), /Unsupported Max device platform windows-x86/);
+});
 
 test('instrument header and patch byte count match the complete patch', () => {
     assert.equal(device.toString('ascii', 0, 4), 'ampf');

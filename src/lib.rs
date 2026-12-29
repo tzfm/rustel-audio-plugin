@@ -164,4 +164,5 @@ impl Vst3Plugin for Rustel {
     ];
 }
 
+#[cfg(not(rustel_max))]
 nice_export_vst3!(Rustel);
