@@ -11,7 +11,7 @@ A VST3 instrument for Strudel, Tidal, Mondo, mini-notation and SuperCollider.
 
 [Download](https://github.com/tzfm/rustel-audio-plugin/releases) ·
 [Outputs](#stereo-outputs) · [Inputs](#live-input) · [MIDI](#midi) ·
-[Automation](#automation-and-rendering) · [Hydra](#hydra) · [Build](#build)
+[Automation](#automation-and-rendering) · [Hydra](#hydra) · [Build](#build) · [Max for Live](max/README.md)
 
 <img src="docs/assets/rustel.gif" width="877" alt="rustel highlights the notes playing at 150 BPM as two orbit meters pulse and a red Hydra pattern moves beside the code.">
 

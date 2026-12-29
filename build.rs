@@ -1,6 +1,7 @@
 use std::{env, fs, io, path::PathBuf};
 
 fn main() -> io::Result<()> {
+    println!("cargo::rustc-check-cfg=cfg(rustel_max)");
     println!("cargo::rerun-if-env-changed=RUSTEL_LICENSES");
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output")).join("LICENSE.txt");
     if let Some(path) = env::var_os("RUSTEL_LICENSES") {

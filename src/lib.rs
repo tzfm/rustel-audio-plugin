@@ -1,6 +1,9 @@
 mod catalog;
 mod editor;
 mod engine;
+#[cfg(rustel_max)]
+#[path = "../max/external/live.rs"]
+mod live;
 mod midi;
 mod pattern;
 mod playback;
