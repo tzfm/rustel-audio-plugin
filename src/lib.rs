@@ -1,6 +1,9 @@
 mod catalog;
 mod editor;
 mod engine;
+#[cfg(rustel_max)]
+#[path = "../max/external/live.rs"]
+mod live;
 mod midi;
 mod pattern;
 mod playback;
@@ -161,4 +164,5 @@ impl Vst3Plugin for Rustel {
     ];
 }
 
+#[cfg(not(rustel_max))]
 nice_export_vst3!(Rustel);

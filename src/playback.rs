@@ -69,6 +69,14 @@ impl Clock {
     }
 }
 
+/// Transport controls supplied by the host for one block.
+pub(super) struct Performance {
+    pub slot: usize,
+    pub play: bool,
+    pub sync: bool,
+    pub tail: f32,
+}
+
 pub(super) struct Player {
     worker: Worker,
     windows: [Option<Window>; SLOTS],
@@ -229,6 +237,24 @@ impl Player {
         controls: &Controls,
         monitor: &Monitor,
     ) -> Result<(), &'static str> {
+        let performance = Performance {
+            slot: controls.slot(),
+            play: controls.play.value(),
+            sync: controls.sync.value(),
+            tail: controls.tail.value(),
+        };
+        self.render_block(buffer, aux, context, controls, monitor, performance)
+    }
+
+    pub fn render_block(
+        &mut self,
+        buffer: &mut Buffer,
+        aux: &mut AuxiliaryBuffers,
+        context: &mut impl ProcessContext<Rustel>,
+        controls: &Controls,
+        monitor: &Monitor,
+        performance: Performance,
+    ) -> Result<(), &'static str> {
         let transport = context.transport();
         let bypass = controls.bypass.value();
         let host_playing = transport.playing && !bypass;
@@ -237,10 +263,10 @@ impl Player {
             self.preview.is_some() && !bypass && !transport.playing && !transport.recording,
         );
         let local = monitor.previewing();
-        let playing = !bypass && (local || (transport.playing && controls.play.value()));
+        let playing = !bypass && (local || (transport.playing && performance.play));
         let sample = transport.pos_samples;
         let rate = f64::from(transport.sample_rate);
-        let synced = controls.sync.value();
+        let synced = performance.sync;
         if let Some(tempo) = transport.tempo.filter(|v| v.is_finite() && *v > 0.) {
             self.host_bpm = tempo;
         }
@@ -260,7 +286,7 @@ impl Player {
         };
         monitor.bpm.store(bpm.to_bits(), Ordering::Relaxed);
         monitor.cycle.store(start.to_bits(), Ordering::Relaxed);
-        let slot = controls.slot();
+        let slot = performance.slot;
         let revision = controls.bank.revision.load(Ordering::Acquire);
         let mut input = context.next_event();
         if revision != self.revision || reset || (bypass && (self.frame != 0 || self.tail.active()))
@@ -275,7 +301,7 @@ impl Player {
             self.tail.cut(rate);
         }
         if leaving {
-            self.release(rate, controls.tail.value());
+            self.release(rate, performance.tail);
         } else if self.tail.slot() == Some(slot) && (playing || change) {
             self.end_tail();
         }

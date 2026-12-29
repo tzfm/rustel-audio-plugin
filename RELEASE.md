@@ -41,3 +41,27 @@ Run `gh release view "$tag"` and check for `SHA256SUMS` and these archives.
 
 Check that each ZIP opens directly to `Rustel.vst3` and `LICENSE.txt`.
 Windows uses a single plugin file. Linux and macOS use bundles.
+
+## Add the Max for Live projects
+
+The separate [Max for Live workflow](.github/workflows/max-live.yml) builds two
+projects on the same tag. Before publishing the device, test the downloaded
+Sets in Live on Windows x64 and Apple silicon. Check stopped preview, disabled
+preview during playback, editing and recall, looping, MIDI, freeze and export.
+See [Live verification](max/VERIFICATION.md).
+
+After the VST3 release is available, download the successful Max run for the
+exact tag and attach the projects with their own checksums.
+
+```sh
+gh run list --workflow max-live.yml --event push --commit "$(git rev-parse "$tag^{}")"
+# Use the successful run ID for this tag.
+dir=$(mktemp -d)
+gh run download "$run_id" --dir "$dir"
+cp "$dir"/rustel-Live-*/*.zip "$dir/"
+(cd "$dir" && shasum -a 256 rustel-Live-arm64.zip rustel-Live-windows-x64.zip > Max-SHA256SUMS)
+gh release upload "$tag" "$dir"/rustel-Live-arm64.zip "$dir"/rustel-Live-windows-x64.zip "$dir"/Max-SHA256SUMS
+```
+
+Keep the release ZIPs separate from the VST3 archives. Link the
+[Max for Live install guide](max/INSTALL.md) in the release notes.
