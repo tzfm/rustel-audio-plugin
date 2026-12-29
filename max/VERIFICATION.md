@@ -20,7 +20,9 @@ The generator stays active as long as Live runs and Play is enabled. Live's free
 
 The README animation uses offscreen renders of the Mac editor, the generated score and preview scripts, and the Live device frame. The rustel engine supplies the active notes, transport and meter values as the kick moves to orbit 2. The native editor checks include pauses between keystrokes and committing a single draft after typing stops.
 
-In Live with development builds, local preview played at the −6 dB Output setting while Live's transport stayed stopped. Stop returned the track to silence. **⌘ Return** started and stopped preview from the editor.
+In Live 12.4.16, clicked Play → Stop → Play twice with Live stopped. The preview produced audio, highlights and meter activity. During Live playback the dimmed button ignored clicks, and the expanded editor disabled preview too. The logo opened Pattern 01. Escape and Collapse closed it. Changed `.gain(.4)` to `.gain(.37)` in a copy of the example, saved and quit Live. The new value survived reopening from disk and switching tracks.
+
+In a separate native test, typed four fragments of an incomplete expression one second apart. The first diagnostic arrived 2.05 seconds after the final edit. The last valid pattern continued playing. Starting the correction cleared the error, and the new score produced highlights after the pause.
 
 Pasted 29 lines into the resizable editor and scrolled with the wheel. The caret stayed on line 29. In Device View, the wheel scrolled the compact score. Clicking a visible character opened the editor at the expected position, line 4, column 7.
 
@@ -30,7 +32,7 @@ In native callback tests, preview started at beat zero while the simulated host 
 
 The final editor uses a borderless AppKit panel above the device. Its top edge changes the editor height. The area underneath remains part of Live's existing window. [Max for Live fixes the device height at 169 pixels](https://docs.cycling74.com/userguide/m4l/live_userinterfaces/).
 
-Tested the panel offscreen in both palettes with a simulated parent window. The bottom edge stayed fixed over heights of 180–520 points and widths of 550–1,260 points. Checked UTF-8 highlighting on a 120-line score, manual scrolling through a slot change, wrapping, zoom to 32 points, undo and flushing the correct draft when changing slots. The expanded editor opened above the device in Live 12.4.16. The compact display tests include caret placement, scroll handling and saved pattern recall. Mouse resizing and track changes still need a final host check. The separate inline Apply/Cancel editor used in the initial recall test has since been removed.
+Tested the panel offscreen in both palettes with a simulated parent window. The bottom edge stayed fixed over heights of 180–520 points and widths of 550–1,260 points. Checked UTF-8 highlighting on a 120-line score, manual scrolling through a slot change, wrapping, zoom to 32 points, undo and flushing the correct draft when changing slots. In Live 12.4.16 the expanded editor opened above Device View with a four-pixel gap on the Retina display. The compact display tests include caret placement, scroll handling and saved pattern recall. In Live, dragging the grip down by 166 screen pixels reduced the panel height from 600 to 434 pixels. Switching to A-Reverb dismissed the open editor. The separate inline Apply/Cancel editor used in the initial recall test has since been removed.
 
 ## Tempo changes and loop boundaries
 
@@ -57,7 +59,7 @@ $: s("hh*16")
 
 ## Platform checks
 
-The native Windows x64 build runs the renderer and Win32 editor tests on Windows Server 2022. The archive includes a 64-bit Max external exporting `ext_main`. Test opening, saving and rendering a Set inside Live on Windows before release. The Mac and Windows editor tests cover preview labels and reject actions during host playback. Check these controls in Live on both platforms before release.
+The native Windows x64 build runs the renderer and Win32 editor tests on Windows Server 2022. The archive includes a 64-bit Max external exporting `ext_main`. Test opening, saving and rendering a Set inside Live on Windows before release. The native editor tests cover preview labels and reject actions during host playback on both platforms.
 
 ## Routing
 

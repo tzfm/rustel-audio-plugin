@@ -49,11 +49,13 @@ static NSString *plainScore(NSString *source) {
 @implementation RustelDivider
 - (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.resizeUpDownCursor]; }
 - (void)mouseDown:(NSEvent *)event {
-    self.anchor = NSEvent.mouseLocation.y - NSMaxY(self.window.frame);
+    // The bottom of this borderless window stays fixed. Use the position
+    // delivered with each event, even when the pointer has already moved.
+    self.anchor = event.locationInWindow.y - NSHeight(self.window.frame);
 }
 - (void)mouseDragged:(NSEvent *)event {
     RustelWindow *window = (RustelWindow *)self.window;
-    window.preferredHeight = NSEvent.mouseLocation.y - self.anchor - NSMinY(window.frame);
+    window.preferredHeight = event.locationInWindow.y - self.anchor;
     [window layoutPanel];
 }
 - (void)drawRect:(NSRect)rect {
@@ -187,7 +189,8 @@ static NSColor *color(double *rgb) {
 
 - (void)anchorAt:(CGFloat)y {
     if (y < 0 && self.isVisible) return; // pattern change in this editor
-    NSWindow *host = NSApp.currentEvent.window ?: NSApp.mainWindow;
+    NSEvent *event = NSApp.currentEvent;
+    NSWindow *host = event.window ?: NSApp.mainWindow;
     if (host == self || NSWidth(host.frame) < 560) host = NSApp.mainWindow;
     if (host == self || NSWidth(host.frame) < 560) host = nil;
     if (host) {
@@ -201,8 +204,14 @@ static NSColor *color(double *rgb) {
     NSRect area = host ? host.frame : NSScreen.mainScreen.visibleFrame;
     // Max reports local coordinates down from the display. Account for
     // its top margin and the Live title strip. No screen capture or AX.
-    CGFloat inset = round(NSEvent.mouseLocation.y + MAX(0,y) + 27 - NSMinY(area));
-    self.bottomInset = inset >= 120 && inset < NSHeight(area)-100 ? inset : 217;
+    BOOL click = host && event.window == host &&
+        (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeLeftMouseUp);
+    CGFloat pointer = click ? event.locationInWindow.y : NSEvent.mouseLocation.y - NSMinY(area);
+    CGFloat inset = round(pointer + MAX(0,y) + 27);
+    // A deferred Max message may arrive after the pointer left Device View.
+    // Fall back to the standard height when the click can't be recovered.
+    self.bottomInset = inset >= 120 && inset < NSHeight(area)-100 && (click || inset <= 434)
+        ? inset : 217;
     [self layoutPanel];
 }
 

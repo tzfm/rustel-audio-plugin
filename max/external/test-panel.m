@@ -28,6 +28,23 @@ static void resize(HiddenPanel *panel, CGFloat width, CGFloat height) {
     assert(panel.status.hidden || NSMaxX(panel.status.frame) <= NSMinX(panel.position.frame));
 }
 
+static NSEvent *mouse_event(HiddenPanel *panel, NSEventType type, CGFloat y) {
+    return [NSEvent mouseEventWithType:type location:NSMakePoint(350, y)
+        modifierFlags:0 timestamp:0 windowNumber:panel.windowNumber context:nil
+        eventNumber:1 clickCount:1 pressure:1];
+}
+
+static void check_drag(HiddenPanel *panel) {
+    resize(panel, 700, 300);
+    NSView *grip = [panel.contentView hitTest:NSMakePoint(350, 296)];
+    assert([grip isKindOfClass:RustelDivider.class]);
+    [grip mouseDown:mouse_event(panel, NSEventTypeLeftMouseDown, 296)];
+    [grip mouseDragged:mouse_event(panel, NSEventTypeLeftMouseDragged, 222)];
+    assert(NSHeight(panel.frame) == 226 && NSMinY(panel.frame) == 215);
+    [grip mouseDragged:mouse_event(panel, NSEventTypeLeftMouseDragged, 420)];
+    assert(NSHeight(panel.frame) == 424 && NSMinY(panel.frame) == 215);
+}
+
 static NSMutableArray *messages;
 static void receive(__unused void *owner, const char *name, long slot, const char *text) {
     [messages addObject:@[@(name), @(slot), text ? @(text) : @""]];
@@ -77,6 +94,7 @@ static void check_editor(double *rgb) {
     HiddenPanel *panel = [[HiddenPanel alloc] initWithPalette:rgb];
     panel.host = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1080,900)
         styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:YES];
+    check_drag(panel);
     resize(panel, 1060, 180);
     NSMutableString *code = NSMutableString.string;
     for (int i = 0; i < 60; ++i)
