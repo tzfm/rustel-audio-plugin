@@ -32,7 +32,7 @@ $cpp = @('/nologo', '/MD', '/O2', '/utf-8', '/std:c++17', '/EHsc', '/DUNICODE', 
 $ui = @('user32.lib', 'gdi32.lib', 'comctl32.lib', 'ole32.lib', 'uuid.lib')
 & $clang @c /c /DMAXAPI_USE_MSCRT /DWIN_VERSION /D_USE_MATH_DEFINES "/I$mx" "/I$msp" max/external/host.c "/Fo$out/host.obj"
 & $clang @cpp /c max/external/panel-win.cpp "/Fo$out/panel.obj"
-& $clang @cpp max/external/test-panel-win.cpp "$out/panel.obj" "/Fo$out/test-panel.obj" "/Fe$out/test-panel.exe" /link @ui
+& $clang @cpp max/external/test-panel-win.cpp "/Fo$out/test-panel.obj" "/Fe$out/test-panel.exe" /link "$out/panel.obj" @ui
 & "$out/test-panel.exe"
 
 # Let rustc link both variants so Windows native library dependencies and

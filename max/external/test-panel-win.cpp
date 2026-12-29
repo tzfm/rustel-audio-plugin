@@ -54,6 +54,13 @@ static void checkEditor(double *palette) {
     CHARRANGE selection{};
     SendMessageW(score, EM_EXGETSEL, 0, LPARAM(&selection));
     CHECK(selection.cpMin == caret && selection.cpMax == caret);
+    SendMessageW(score, EM_SETSEL, caret, caret + 3);
+    CHARFORMAT2W format{};
+    format.cbSize = sizeof(format);
+    SendMessageW(score, EM_GETCHARFORMAT, SCF_SELECTION, LPARAM(&format));
+    auto channel = [&](int i) { return int(palette[i] * 255 + .5); };
+    CHECK(format.crBackColor == RGB(channel(6), channel(7), channel(8)));
+    SendMessageW(score, EM_SETSEL, caret, caret);
     CHECK(SendMessageW(score, EM_GETLINECOUNT, 0, 0) >= 120);
     SendMessageW(score, EM_LINESCROLL, 0, -12);
     LRESULT first = SendMessageW(score, EM_GETFIRSTVISIBLELINE, 0, 0);
