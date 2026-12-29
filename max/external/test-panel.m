@@ -5,10 +5,12 @@
 
 @interface HiddenPanel : RustelWindow
 @property NSWindow *host;
+@property BOOL simulateVisible;
 @end
 
 @implementation HiddenPanel
 - (NSWindow *)parentWindow { return self.host; }
+- (BOOL)isVisible { return self.simulateVisible || [super isVisible]; }
 - (void)orderWindow:(NSWindowOrderingMode)place relativeTo:(NSInteger)number {
     assert(place == NSWindowOut);
     [super orderWindow:place relativeTo:number];
@@ -34,20 +36,44 @@ static NSEvent *mouse_event(HiddenPanel *panel, NSEventType type, CGFloat y) {
         eventNumber:1 clickCount:1 pressure:1];
 }
 
-static void check_drag(HiddenPanel *panel) {
-    resize(panel, 700, 300);
-    NSView *grip = [panel.contentView hitTest:NSMakePoint(350, 296)];
-    assert([grip isKindOfClass:RustelDivider.class]);
-    [grip mouseDown:mouse_event(panel, NSEventTypeLeftMouseDown, 296)];
-    [grip mouseDragged:mouse_event(panel, NSEventTypeLeftMouseDragged, 222)];
-    assert(NSHeight(panel.frame) == 226 && NSMinY(panel.frame) == 215);
-    [grip mouseDragged:mouse_event(panel, NSEventTypeLeftMouseDragged, 420)];
-    assert(NSHeight(panel.frame) == 424 && NSMinY(panel.frame) == 215);
-}
-
 static NSMutableArray *messages;
 static void receive(__unused void *owner, const char *name, long slot, const char *text) {
     [messages addObject:@[@(name), @(slot), text ? @(text) : @""]];
+}
+
+static void check_drag(HiddenPanel *panel, const report *state) {
+    resize(panel, 700, 300);
+    NSView *grip = [panel.contentView hitTest:NSMakePoint(350, 296)];
+    assert([grip isKindOfClass:RustelDivider.class]);
+    NSRange selection = panel.score.selectedRange;
+    NSPoint origin = panel.score.visibleRect.origin;
+    messages = NSMutableArray.array;
+    panel.simulateVisible = YES;
+    [grip mouseDown:mouse_event(panel, NSEventTypeLeftMouseDown, 296)];
+    // Simulate a 1 kHz pointer and the actual 20 Hz Max poll without sleeps.
+    for (int tick = 0; tick < 20; ++tick) {
+        NSRect previous = panel.frame;
+        for (int i = 1; i <= 50; ++i) {
+            CGFloat y = tick % 2 ? 246 + i : 296 - i;
+            [grip mouseDragged:mouse_event(panel, NSEventTypeLeftMouseDragged, y)];
+            assert(NSEqualRects(panel.frame, previous));
+        }
+        editor_poll((__bridge void *)panel, 16, state, NULL, receive);
+        assert(NSEqualRects(panel.frame, NSMakeRect(9, 215, 700, tick % 2 ? 300 : 250)));
+    }
+    [grip mouseDragged:mouse_event(panel, NSEventTypeLeftMouseDragged, 412)];
+    [grip mouseUp:mouse_event(panel, NSEventTypeLeftMouseUp, 420)];
+    assert(NSHeight(panel.frame) == 424 && NSMinY(panel.frame) == 215);
+    assert(NSEqualRanges(selection, panel.score.selectedRange));
+    assert(NSEqualPoints(origin, panel.score.visibleRect.origin));
+    assert(!panel.dirty && messages.count == 0);
+
+    // Dismissing the editor mid-drag must ignore any late release.
+    [grip mouseDown:mouse_event(panel, NSEventTypeLeftMouseDown, 420)];
+    panel.simulateVisible = NO;
+    [grip mouseDragged:mouse_event(panel, NSEventTypeLeftMouseDragged, 230)];
+    [grip mouseUp:mouse_event(panel, NSEventTypeLeftMouseUp, 220)];
+    assert(panel.preferredHeight == 424 && NSHeight(panel.frame) == 424);
 }
 
 static void removeOnEdit(void *owner, const char *name, long slot, const char *text) {
@@ -94,7 +120,6 @@ static void check_editor(double *rgb) {
     HiddenPanel *panel = [[HiddenPanel alloc] initWithPalette:rgb];
     panel.host = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1080,900)
         styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:YES];
-    check_drag(panel);
     resize(panel, 1060, 180);
     NSMutableString *code = NSMutableString.string;
     for (int i = 0; i < 60; ++i)
@@ -116,6 +141,7 @@ static void check_editor(double *rgb) {
     [panel update:&r slot:1];
     [panel update:&r slot:16];
     assert(NSEqualRects(visible, score.visibleRect));
+    check_drag(panel, &r);
     check_preview(panel);
     resize(panel, 550, 520);
     resize(panel, 1260, 300);

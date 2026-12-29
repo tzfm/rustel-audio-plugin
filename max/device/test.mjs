@@ -200,6 +200,44 @@ function instance(os = 'macintosh') {
     return {ui, sent, highlighted, frame, changes, faces, pixels};
 }
 
+test('the compact score only redraws when a poll changes visible feedback', () => {
+    const {ui, frame} = instance('windows');
+    let redraws = 0;
+    ui.mgraphics.redraw = () => redraws++;
+    const meters = Array(16).fill(0);
+    function poll({open = 1, playing = 0, beat = 0, bpm = 120, ranges = []} = {}) {
+        const before = redraws;
+        ui.report('state', playing, beat, bpm, playing, 0, 0, open);
+        ui.report('meters', ...meters);
+        ui.report('highlight', ...ranges);
+        return redraws - before;
+    }
+    assert.equal(poll(), 1);
+    for (let i = 0; i < 100; ++i) assert.equal(poll(), 0);
+    assert.equal(poll({open: 0}), 1);
+    assert.equal(poll({open: 0, bpm: 132}), 1);
+    assert.ok(frame().includes('132.0 BPM'));
+    assert.equal(poll({playing: 1}), 1);
+    assert.equal(poll({playing: 1, beat: .5}), 0);
+    assert.equal(poll({playing: 1, beat: 1}), 1);
+    const event = {playing: 1, beat: 1, ranges: [0, 1]};
+    assert.equal(poll(event), 1);
+    assert.equal(poll(event), 0);
+    assert.equal(poll({...event, ranges: [1, 2]}), 1);
+    assert.equal(poll(), 1);
+    meters[15] = 1;
+    assert.equal(poll(), 1);
+    meters[15] = 0;
+    assert.equal(poll(), 1); // Still visibly decaying.
+    for (let i = 0; i < 20; ++i) poll();
+    assert.equal(poll(), 0); // Below one pixel.
+    ui.report('error', 'broken');
+    assert.ok(frame().includes('broken'));
+    assert.equal(poll(), 1);
+    assert.ok(!frame().includes('broken'));
+    assert.equal(poll(), 0);
+});
+
 test('panel code survives automation, a Set round trip and reopening at the selected slot', () => {
     const {ui, sent} = instance();
     const draft = 'note("a2 b2")\r\n  .gain(.2) // é, 🌙';

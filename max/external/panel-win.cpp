@@ -64,6 +64,7 @@ struct Panel {
     HBRUSH header{}, paper{};
     COLORREF bg{}, fg{}, accent{}, highlight{}, dim{};
     int dpi = 96, zoom = 15, height = 300, bottom = 217, drag = 0;
+    int toolbarWidth = -1, clientHeight = 0;
     long slot = 0, choose = 0;
     bool toggle = false, dirty = false, composing = false, internal = false;
     bool stale = false, repaint = true;
@@ -112,6 +113,7 @@ struct Panel {
         choose = 0;
         toggle = false;
         changed = 0;
+        if (GetCapture() == window) ReleaseCapture();
         ShowWindow(window, SW_HIDE);
     }
     void dispose() {
@@ -219,8 +221,18 @@ void Panel::layout() {
 void Panel::resize() {
     RECT r{};
     GetClientRect(window, &r);
+    clientHeight = r.bottom;
+    // SetWindowPos lets Windows combine paints. A vertical drag changes
+    // only the score's viewport, never the controls above it.
+    constexpr UINT flags = SWP_NOACTIVATE | SWP_NOZORDER;
+    SetWindowPos(score, nullptr, px(48), px(37), r.right - px(48), r.bottom - px(40), flags);
+    if (toolbarWidth == r.right) {
+        invalidateGutter();
+        return;
+    }
+    toolbarWidth = r.right;
     auto place = [&](int id, int x, int width, int h = 24) {
-        MoveWindow(item(id), x, px(10), std::max(0,width), px(h), TRUE);
+        SetWindowPos(item(id), nullptr, x, px(10), std::max(0,width), px(h), flags);
     };
     place(Patterns, px(9), px(116), 360);
     place(Tempo, px(134), px(150));
@@ -232,13 +244,13 @@ void Panel::resize() {
     place(Larger, r.right - px(137), px(32));
     place(Play, r.right - px(94), px(56));
     place(Collapse, r.right - px(36), px(30));
-    MoveWindow(score, px(48), px(37), r.right - px(48), r.bottom - px(40), TRUE);
     InvalidateRect(window, nullptr, FALSE);
 }
 
 void Panel::scale(int delta) {
     zoom = std::clamp(zoom + delta, 11, 32);
     if (!delta) {
+        toolbarWidth = -1; // DPI changes also affect the toolbar's height and margins.
         HFONT old = labelFont;
         labelFont = CreateFontW(-px(13),0,0,0,FW_MEDIUM,0,0,0,DEFAULT_CHARSET,0,0,0,0,L"Segoe UI");
         for (int id = Patterns; id <= Position; ++id)
@@ -518,15 +530,18 @@ LRESULT CALLBACK Panel::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_MOUSEMOVE:
-        if (GetCapture() == hwnd) {
-            RECT r;
-            GetClientRect(hwnd, &r);
-            p->height = std::max(120, MulDiv(r.bottom - GET_Y_LPARAM(lp) + p->drag, 96, p->dpi));
-            p->layout();
-        }
-        return 0;
     case WM_LBUTTONUP:
-        if (GetCapture() == hwnd) ReleaseCapture();
+        if (GetCapture() == hwnd) {
+            // Let the existing 50 ms Max UI poll consume the latest
+            // height. Always land at the exact release point, even if
+            // no poll or final move was delivered during this drag.
+            int pixels = p->clientHeight - GET_Y_LPARAM(lp) + p->drag;
+            p->height = std::max(120, MulDiv(pixels, 96, p->dpi));
+            if (msg == WM_LBUTTONUP) {
+                ReleaseCapture();
+                p->layout();
+            }
+        }
         return 0;
     case WM_PAINT: p->paint(); return 0;
     case WM_CTLCOLORSTATIC:
