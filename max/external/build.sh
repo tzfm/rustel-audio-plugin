@@ -39,6 +39,7 @@ package=$(cargo pkgid --locked)
 version=${package##*@}
 plutil -insert CFBundleShortVersionString -string "${version%%-*}" "$plist"
 plutil -insert CFBundleVersion -string "${version%%-*}" "$plist"
+strip -S "$bundle/Contents/MacOS/$name"
 codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"
 if [ -e "$out/$name.mxo" ]; then

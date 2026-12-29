@@ -45,7 +45,10 @@ jobs:
         if: runner.os == 'macOS'
         env:
           MACOSX_DEPLOYMENT_TARGET: '15.0'
-        run: sh max/build.sh
+        run: |
+          export CFLAGS="-ffile-prefix-map=$HOME=deps -ffile-prefix-map=$PWD=."
+          export RUSTFLAGS="--remap-path-prefix=$HOME=deps --remap-path-prefix=$PWD=."
+          sh max/build.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rustel-Live-${{ matrix.platform }}

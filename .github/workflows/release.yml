@@ -121,6 +121,7 @@ jobs:
             dir="$bundle/Contents"
             mkdir -p "$dir/MacOS"
             cp Rustel "$dir/MacOS/Rustel"
+            install_name_tool -id "@rpath/Rustel.$format/Contents/MacOS/Rustel" "$dir/MacOS/Rustel"
             plist="$dir/Info.plist"
             plutil -create xml1 "$plist"
             plutil -insert CFBundleIdentifier -string "cc.rustel.$format" "$plist"
