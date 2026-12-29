@@ -1,8 +1,8 @@
 use std::sync::atomic::Ordering;
 
 use egui::{
-    Align2, Color32, DragValue, FontId, Key, Rect, RichText, Sense, Shape, Stroke, Ui, Vec2,
-    WidgetInfo, pos2, vec2,
+    Align2, Color32, DragValue, FontId, Key, Rect, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo,
+    pos2, vec2,
 };
 use nice_plug::prelude::*;
 use rustel_engine::audio::MAX_ORBITS;
@@ -78,6 +78,7 @@ pub(super) fn show(
     params: &Controls,
     setter: &ParamSetter<'_>,
     monitor: &Monitor,
+    transport_pressed: bool,
     levels: &mut [f32; 2],
 ) {
     let rect = ui.max_rect();
@@ -141,12 +142,22 @@ pub(super) fn show(
         FontId::monospace(11.),
         if synced { p.accent } else { p.muted },
     );
-    for xx in [x + 185., right - 254.] {
+    let width = (rect.width() - 670.).clamp(96., 132.);
+    let meter = right - width;
+    for xx in [x + 185., meter - 222.] {
         ui.painter().vline(xx, y - 15.0..=y + 15., (1., p.edge));
     }
-    preview(ui, pos2(x + 218., y), monitor, p);
+    transport(
+        ui,
+        pos2(x + 218., y),
+        params,
+        setter,
+        monitor,
+        transport_pressed,
+        p,
+    );
     let start = x + 248.;
-    let end = right - 274.;
+    let end = meter - 242.;
     let cycle = monitor.position();
     let running = monitor.running.load(Ordering::Relaxed);
     let painter = ui.painter();
@@ -181,13 +192,13 @@ pub(super) fn show(
         );
     }
 
-    output(ui, pos2(right - 220., y), &params.gain, setter, p);
-    let width = 132.;
+    knob(ui, pos2(meter - 188., y), &params.tail, setter, p);
+    knob(ui, pos2(meter - 88., y), &params.gain, setter, p);
     for (i, level) in levels.iter_mut().enumerate() {
         let peak = f32::from_bits(monitor.peaks[i].swap(0, Ordering::Relaxed));
         *level = peak.max(*level * 0.85);
         let yy = y - 14. + i as f32 * 9.;
-        let bar = Rect::from_min_size(pos2(right - width, yy), vec2(width, 6.));
+        let bar = Rect::from_min_size(pos2(meter, yy), vec2(width, 6.));
         let painter = ui.painter();
         painter.rect_filled(bar, 1, p.bg);
         let amount = ((20. * level.log10() + 48.) / 54.).clamp(0., 1.);
@@ -200,7 +211,7 @@ pub(super) fn show(
     }
     for (offset, label) in [(0., "-48"), (0.44, "-24"), (0.89, "0")] {
         ui.painter().text(
-            pos2(right - width + offset * width, y + 10.),
+            pos2(meter + offset * width, y + 10.),
             Align2::LEFT_CENTER,
             label,
             FontId::monospace(10.),
@@ -209,14 +220,11 @@ pub(super) fn show(
     }
 }
 
-const PREVIEW: egui::KeyboardShortcut =
+const TRANSPORT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::Enter);
 
-pub(super) fn shortcut(ui: &Ui, monitor: &Monitor) {
-    if !monitor.can_preview() {
-        return;
-    }
-    let pressed = ui.input_mut(|input| {
+pub(super) fn shortcut(ui: &Ui) -> bool {
+    ui.input_mut(|input| {
         let mut pressed = false;
         input.events.retain(|event| {
             if let egui::Event::Key {
@@ -226,8 +234,8 @@ pub(super) fn shortcut(ui: &Ui, monitor: &Monitor) {
                 repeat,
                 ..
             } = event
-                && *key == PREVIEW.logical_key
-                && modifiers.matches_exact(PREVIEW.modifiers)
+                && *key == TRANSPORT.logical_key
+                && modifiers.matches_exact(TRANSPORT.modifiers)
             {
                 pressed |= !repeat;
                 return false;
@@ -235,19 +243,35 @@ pub(super) fn shortcut(ui: &Ui, monitor: &Monitor) {
             true
         });
         pressed
-    });
-    if pressed {
-        monitor.toggle_preview();
-    }
+    })
 }
 
-fn preview(ui: &mut Ui, center: egui::Pos2, monitor: &Monitor, p: Palette) {
-    let available = monitor.can_preview();
-    let playing = monitor.previewing();
-    let name = if playing {
-        "Stop preview"
+fn transport(
+    ui: &mut Ui,
+    center: egui::Pos2,
+    params: &Controls,
+    setter: &ParamSetter<'_>,
+    monitor: &Monitor,
+    pressed: bool,
+    p: Palette,
+) {
+    let tailing = monitor.tailing();
+    let host = monitor.host_active();
+    let available = tailing || host || monitor.can_preview();
+    let playing = if host {
+        params.play.value()
     } else {
-        "Preview pattern"
+        monitor.previewing()
+    };
+    let name = if tailing {
+        "Cut tail"
+    } else {
+        match (host, playing) {
+            (true, true) => "Stop pattern",
+            (true, false) => "Play pattern",
+            (false, true) => "Stop preview",
+            (false, false) => "Preview pattern",
+        }
     };
     let rect = Rect::from_center_size(center, Vec2::splat(32.));
     let mut area = super::child(ui, rect);
@@ -261,9 +285,10 @@ fn preview(ui: &mut Ui, center: egui::Pos2, monitor: &Monitor, p: Palette) {
         )
         .accessible_name(name);
     let active = response.hovered() || response.has_focus();
-    let color = if playing && !ui.visuals().dark_mode {
+    let stop = playing || tailing;
+    let color = if stop && !ui.visuals().dark_mode {
         Color32::from_rgb(0xbd, 0x4d, 0x0a)
-    } else if playing {
+    } else if stop {
         Color32::from_rgb(0xff, 0x93, 0x51)
     } else if available {
         p.accent
@@ -272,8 +297,12 @@ fn preview(ui: &mut Ui, center: egui::Pos2, monitor: &Monitor, p: Palette) {
     };
     let painter = ui.painter();
     painter.circle_filled(center, 15., p.bg);
-    painter.circle_stroke(center, 15., (1., if active { color } else { p.edge }));
-    if playing {
+    painter.circle_stroke(
+        center,
+        15.,
+        (1., if active || tailing { color } else { p.edge }),
+    );
+    if stop {
         painter.rect_filled(Rect::from_center_size(center, Vec2::splat(10.)), 1, color);
     } else {
         painter.add(Shape::convex_polygon(
@@ -287,26 +316,26 @@ fn preview(ui: &mut Ui, center: egui::Pos2, monitor: &Monitor, p: Palette) {
         ));
     }
 
-    if response.clicked() {
-        monitor.toggle_preview();
+    if available && (pressed || response.clicked()) {
+        if tailing {
+            monitor.cut_tail();
+        } else if host {
+            set(setter, &params.play, !playing);
+        } else {
+            monitor.toggle_preview();
+        }
     }
     response
         .on_hover_ui(|ui| {
-            ui.label(format!("{name}  {}", ui.ctx().format_shortcut(&PREVIEW)));
+            ui.label(format!("{name}  {}", ui.ctx().format_shortcut(&TRANSPORT)));
         })
-        .on_disabled_hover_text("Preview is available when the DAW is stopped");
+        .on_disabled_hover_text("Playback unavailable");
 }
 
-fn output(
-    ui: &mut Ui,
-    center: egui::Pos2,
-    param: &FloatParam,
-    setter: &ParamSetter<'_>,
-    p: Palette,
-) {
+fn knob(ui: &mut Ui, center: egui::Pos2, param: &FloatParam, setter: &ParamSetter<'_>, p: Palette) {
     let response = ui.interact(
         Rect::from_center_size(center, Vec2::splat(40.)),
-        ui.scope_id().with("output"),
+        ui.scope_id().with(param.name()),
         Sense::click_and_drag(),
     );
     let current = param.unmodulated_normalized_value();
@@ -373,14 +402,30 @@ fn output(
         (2., p.fg),
     );
     painter.text(
-        center + vec2(24., 0.),
+        center + vec2(24., -8.),
         Align2::LEFT_CENTER,
-        format!("{:.1} dB", param.value()),
-        FontId::monospace(11.),
+        param.name(),
+        FontId::proportional(12.),
+        p.muted,
+    );
+    painter.text(
+        center + vec2(24., 8.),
+        Align2::LEFT_CENTER,
+        param.normalized_value_to_string(current, true),
+        FontId::monospace(if param.value() == crate::pattern::NATURAL_TAIL {
+            16.
+        } else {
+            11.
+        }),
         p.fg,
     );
-    response.on_hover_text(RichText::new(format!(
-        "{} · Drag vertically · Shift for fine control · Double-click to reset",
-        param.name()
-    )));
+    response.on_hover_ui(|ui| {
+        if param.name() == "Tail" {
+            ui.label("Fade on stop or pattern change. Set ∞ for natural decay.");
+        }
+        ui.label(format!(
+            "{} · Drag vertically · Shift for fine control · Double-click to reset",
+            param.name()
+        ));
+    });
 }

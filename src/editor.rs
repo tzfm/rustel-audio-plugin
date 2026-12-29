@@ -244,7 +244,7 @@ impl NiceEguiApp for Panel {
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut Frame) {
-        strip::shortcut(ui, &self.monitor);
+        let transport_pressed = strip::shortcut(ui);
         let settings = settings::current();
         let p = Palette::new(
             self.preferences
@@ -273,6 +273,7 @@ impl NiceEguiApp for Panel {
             &self.controls,
             &setter,
             &self.monitor,
+            transport_pressed,
             &mut self.levels,
         );
         let body = rect.with_min_y(top + 1.).with_max_y(bottom - 1.);
@@ -297,7 +298,7 @@ impl NiceEguiApp for Panel {
         if browsing && (!self.samples || self.preferences.is_some()) {
             self.monitor.preview.cancel();
         }
-        let active = running || self.levels.iter().any(|&v| v > 0.001);
+        let active = running || self.monitor.tailing() || self.levels.iter().any(|&v| v > 0.001);
         ui.ctx()
             .request_repaint_after(Duration::from_millis(if active { 16 } else { 150 }));
     }
@@ -640,6 +641,10 @@ impl Panel {
             (p.muted, "Paste a pattern to begin")
         } else if running {
             (p.green, "Playing")
+        } else if self.monitor.tailing() {
+            (p.accent, "Tail")
+        } else if self.monitor.host_active() {
+            (p.muted, "Stopped")
         } else {
             (p.green, "Ready")
         };

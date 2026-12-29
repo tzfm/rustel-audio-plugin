@@ -26,7 +26,9 @@ A VST3 instrument for Strudel, Tidal, Mondo, mini-notation and SuperCollider.
 Choose a language below the editor. Each pattern saves its language and last playable code.
 SuperCollider runs inside rustel, as a score or an inline `scd` block in Strudel.
 
-With the DAW stopped, click Play beside Cycle or press Ctrl+Enter (Cmd+Enter on macOS). Preview starts at cycle zero and uses the selected tempo. Click the orange square or press the shortcut again to stop. DAW playback takes over automatically. Keep the audio engine on while stopped.
+With the DAW stopped, click Play beside Cycle or press Ctrl+Enter (Cmd+Enter on macOS) to preview from cycle zero. Keep the audio engine on. DAW playback takes over automatically.
+
+During DAW playback, the same button and shortcut control Play/Stop. Stop lets the sound ring out. Press Stop again to cut it.
 
 The logo shows the left spectrum above the waveform and the right below. Bass is on the left.
 
@@ -94,7 +96,13 @@ note("~ f1 ~ f1").midichan(2).midi("ReaSynth")
 
 ## Automation and rendering
 
-One cycle spans four quarter notes. Automate Pattern to switch among 16 slots without resetting the cycle. Select an empty slot at the end to keep new notes out of the render tail.
+One cycle spans four quarter notes. Automate Pattern to switch among 16 slots on the DAW timeline. The new pattern starts at full level.
+
+- Play/Stop turns pattern triggers on or off. Play resumes at the current DAW position. Stop sends MIDI note-offs.
+- Tail sets the fade for the outgoing sound at a stop or pattern change. Set it before the change. The default is 100 ms. Zero cuts with a short ramp. Turn past 8 seconds to ∞ for natural decay. Only the most recent tail plays.
+- Output sets the level of the mix and orbit outputs, including the tail.
+
+Leave space after the last stop in your render. The DAW must keep processing audio to hear the tail.
 
 Offline renders wait for the pattern and its samples. If rustel cannot prepare the pattern, it reports a render error to the host. Sample previews use only the mix. Pattern previews use the regular audio and MIDI routes.
 
@@ -108,7 +116,7 @@ If the host keeps the editor at a fixed size, use Settings → Hydra → Pop out
 
 ## Build
 
-Use Git Bash on Windows or a Unix shell. The first command fetches the pinned engine and VST3 wrapper and applies their patches.
+Use Git Bash on Windows or a Unix shell. The first command fetches the pinned engine and VST3 wrapper and applies their patches. If you built an earlier version with a different `host-api.patch`, rename the generated `.rustel` directory first.
 
 ```sh
 sh prepare.sh

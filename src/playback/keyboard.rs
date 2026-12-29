@@ -110,6 +110,17 @@ impl Keyboard {
         }
     }
 
+    pub fn take_releasing(&mut self) -> Self {
+        let mut keys = std::mem::take(self);
+        for channel in &mut keys.channels {
+            channel.release |= channel.held;
+            channel.held = 0;
+            channel.pedal = false;
+        }
+        keys.pending = true;
+        keys
+    }
+
     pub fn release(&mut self, backend: &mut ScalarBackend, frame: u64) {
         if self.pending {
             self.pending = false;

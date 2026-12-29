@@ -97,17 +97,13 @@ impl Display {
             .with_max_x(right - TAB_WIDTH - 1.)
             .with_max_y(bounds.top() + 54.);
         let center = egui::pos2(right - TAB_WIDTH * 0.5, header.center().y);
-        let divider = if width > 0. {
-            let panel = bounds.with_min_x(right - TAB_WIDTH);
-            self.picture(ui, panel, p, controls, monitor);
-            panel.left()
-        } else {
-            right
-        };
+        if width > 0. {
+            self.picture(ui, bounds.with_min_x(right), p, controls, monitor);
+        }
         ui.painter()
-            .vline(divider - 0.5, bounds.y_range(), (1., p.edge));
+            .vline(right - 0.5, bounds.y_range(), (1., p.edge));
         self.tab(ui, p, controls, monitor, center);
-        (bounds.with_max_x(divider - 1.), header)
+        (bounds.with_max_x(right - 1.), header)
     }
 
     fn tab(
@@ -140,20 +136,11 @@ impl Display {
         }
         let live = monitor.running.load(Ordering::Relaxed)
             && (mode != Hydra::Collapsed || monitor.visuals.has_scene.load(Ordering::Relaxed));
-        let radius = if expanded {
-            egui::CornerRadius {
-                nw: 0,
-                sw: 0,
-                ne: 4,
-                se: 4,
-            }
-        } else {
-            egui::CornerRadius {
-                nw: 4,
-                sw: 4,
-                ne: 0,
-                se: 0,
-            }
+        let radius = egui::CornerRadius {
+            nw: 4,
+            sw: 4,
+            ne: 0,
+            se: 0,
         };
         let fill = if hover { p.edge } else { p.bg };
         ui.painter()
@@ -164,7 +151,7 @@ impl Display {
         } else {
             0.
         };
-        let mark = center - vec2(5. * sign, 0.);
+        let mark = center - vec2(5., 0.);
         let ink = if live || hover || mode != Hydra::Collapsed {
             p.accent
         } else {
@@ -187,7 +174,7 @@ impl Display {
             .collect();
         ui.painter().add(Shape::closed_line(points, (1.36, ink)));
         ui.painter().circle_filled(mark, 1.05 + 0.28 * breath, ink);
-        let arrow = center + vec2(9. * sign, 0.);
+        let arrow = center + vec2(9., 0.);
         ui.painter().add(Shape::line(
             vec![
                 arrow + vec2(-1.75 * sign, -3.5),

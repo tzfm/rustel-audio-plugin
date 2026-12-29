@@ -39,7 +39,7 @@ index f959aab..9055359 100644
          // Aligned 128-frame fast path: stereo-packed FFT + direct wet addition
          // with no intermediate wet FIFO staging.
 diff --git a/crates/audio/src/scalar.rs b/crates/audio/src/scalar.rs
-index 426cbfc..7fd7f51 100644
+index 426cbfc..e828393 100644
 --- a/crates/audio/src/scalar.rs
 +++ b/crates/audio/src/scalar.rs
 @@ -2050,4 +2050,5 @@ pub struct ScalarBackend {
@@ -48,6 +48,27 @@ index 426cbfc..7fd7f51 100644
 +    wait_for_inserts: bool,
      /// Bitmask of heavy voice pools already populated in [`RenderMode::Offline`].
      offline_pools_warmed: u8,
+@@ -2456,4 +2457,20 @@ impl ScalarBackend {
+     }
+
++    /// Transfer live input and sample ownership to a freshly reset pattern.
++    pub fn begin_pattern(&mut self, previous: &mut Self) {
++        std::mem::swap(&mut self.bank, &mut previous.bank);
++        std::mem::swap(&mut self.input, &mut previous.input);
++        self.input_cursor = previous.input_cursor;
++        self.orbit_channels.fill(None);
++        self.orbit_djf.fill(DjfState::default());
++    }
++
++    /// Both renderers read the same installed PCM, one after the other.
++    pub fn process_tail(&mut self, active: &mut Self, output: &mut [f32], frames: usize) {
++        std::mem::swap(&mut self.bank, &mut active.bank);
++        self.process_block(output, frames);
++        std::mem::swap(&mut self.bank, &mut active.bank);
++    }
++
+     pub fn install_sample(
+         &mut self,
 diff --git a/crates/audio/src/scalar/effects.rs b/crates/audio/src/scalar/effects.rs
 index 11cb572..4ac960e 100644
 --- a/crates/audio/src/scalar/effects.rs
@@ -135,7 +156,7 @@ index 2fb40cb..81ce3c7 100644
                                  through_effect.then(|| {
                                      InstrumentChain::new(
 diff --git a/crates/csound/src/lib.rs b/crates/csound/src/lib.rs
-index dcc53a7..06696a4 100644
+index dcc53a7..bf2cdc1 100644
 --- a/crates/csound/src/lib.rs
 +++ b/crates/csound/src/lib.rs
 @@ -113,4 +113,6 @@ struct Events {
@@ -151,7 +172,7 @@ index dcc53a7..06696a4 100644
 -    events: Arc<Mutex<Events>>,
 +    events: Scores,
 +    windows: Arc<Mutex<BTreeMap<u32, Scores>>>,
-+    replay: bool,
++    host_frames: Option<Arc<AtomicU32>>,
      errors: Arc<Mutex<Vec<String>>>,
      instances: Arc<AtomicUsize>,
 @@ -129,14 +133,10 @@ impl Program {
@@ -170,7 +191,7 @@ index dcc53a7..06696a4 100644
 -            events: Arc::new(Mutex::new(Events::default())),
 +            events: Arc::default(),
 +            windows: Arc::default(),
-+            replay: false,
++            host_frames: None,
              errors: Arc::new(Mutex::new(Vec::new())),
              instances: Arc::new(AtomicUsize::new(0)),
 @@ -145,4 +145,34 @@ impl Program {
@@ -188,13 +209,13 @@ index dcc53a7..06696a4 100644
 +
 +    /// Keep the orchestra running across host windows. The upper half of a
 +    /// reusable score ID selects its window, the lower half selects the event.
-+    pub fn for_window(mut self) -> Result<Self, String> {
++    pub fn for_window(mut self, host_frames: Arc<AtomicU32>) -> Result<Self, String> {
 +        let id = Self::next_key()?.preset;
 +        self.events = Arc::new(Mutex::new(Events {
 +            next: u64::from(id) << 32,
 +            ..Events::default()
 +        }));
-+        self.replay = true;
++        self.host_frames = Some(host_frames);
 +        {
 +            let mut windows = self
 +                .windows
@@ -218,7 +239,7 @@ index dcc53a7..06696a4 100644
 @@ -233,4 +263,9 @@ impl Program {
 
      fn take(&self, id: u64) -> Option<String> {
-+        if self.replay {
++        if self.host_frames.is_some() {
 +            let window = (id >> 32) as u32;
 +            let scores = Arc::clone(self.windows.lock().ok()?.get(&window)?);
 +            return scores.lock().ok()?.scores.get(&id).cloned();
@@ -229,9 +250,33 @@ index dcc53a7..06696a4 100644
              sources: Arc::default(),
              events: Arc::default(),
 +            windows: Arc::default(),
-+            replay: false,
++            host_frames: None,
              errors: Arc::default(),
              instances: Arc::default(),
+diff --git a/crates/csound/src/worker.rs b/crates/csound/src/worker.rs
+index ee2eb3c..7f047d9 100644
+--- a/crates/csound/src/worker.rs
++++ b/crates/csound/src/worker.rs
+@@ -634,8 +634,15 @@ impl State {
+             // now. The callback posts a block's notes before it moves the
+             // bound for that block.
+-            let lead = self.channel.lead.load(Ordering::Acquire);
+-            let runway = lead
+-                .saturating_sub(CALLBACK_BLOCK)
+-                .clamp(MIN_RUNWAY_FRAMES, RUNWAY_FRAMES);
++            // A DAW consumes a whole host block in bursts of smaller DSP blocks.
++            let runway = if let Some(frames) = &self.program.host_frames {
++                u64::from(frames.load(Ordering::Relaxed))
++                    .clamp(MIN_RUNWAY_FRAMES, RING_FRAMES / 2)
++            } else {
++                self.channel
++                    .lead
++                    .load(Ordering::Acquire)
++                    .saturating_sub(CALLBACK_BLOCK)
++                    .clamp(MIN_RUNWAY_FRAMES, RUNWAY_FRAMES)
++            };
+             let read = self.channel.read.load(Ordering::Acquire);
+             let target = if self.channel.offline.load(Ordering::Acquire) {
 diff --git a/crates/runtime/src/csound.rs b/crates/runtime/src/csound.rs
 index 3718751..f7ddb85 100644
 --- a/crates/runtime/src/csound.rs
@@ -471,9 +516,16 @@ index f6076b6..04aef65 100644
      /// Trust the scripts of one exact origin, such as `https://glossing.dev`.
      ///
 diff --git a/crates/runtime/src/session.rs b/crates/runtime/src/session.rs
-index 096da10..43614c3 100644
+index 096da10..828910c 100644
 --- a/crates/runtime/src/session.rs
 +++ b/crates/runtime/src/session.rs
+@@ -41,5 +41,5 @@ use std::sync::Arc;
+ #[cfg(feature = "vst")]
+ use std::sync::Mutex;
+-use std::sync::atomic::AtomicBool;
++use std::sync::atomic::{AtomicBool, AtomicU32};
+ use std::time::Duration;
+ use std::time::Instant;
 @@ -589,4 +589,6 @@ pub struct SessionConfig {
      /// `import('https://...')`. Empty by default.
      pub score_import_access: ScoreImportAccess,
@@ -545,12 +597,15 @@ index 096da10..43614c3 100644
 +            .stage_from_snapshot(accepted, effects, self.orchestra_access())
      }
 
-@@ -1979,4 +2004,36 @@ impl Session {
+@@ -1979,4 +2004,39 @@ impl Session {
      }
 
 +    /// Share the current orchestra with one replayable host window.
-+    pub fn csound_window(&self) -> Result<rustel_csound::Program, String> {
-+        self.csound().program()?.for_window()
++    pub fn csound_window(
++        &self,
++        host_frames: Arc<AtomicU32>,
++    ) -> Result<rustel_csound::Program, String> {
++        self.csound().program()?.for_window(host_frames)
 +    }
 +
 +    /// Resolve score instruments alongside the host's samples, off the audio thread.

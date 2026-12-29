@@ -82,6 +82,19 @@ impl Plugin for Rustel {
         Arc::clone(&self.controls) as _
     }
 
+    fn filter_state(state: &mut PluginState) {
+        use nice_plug::plugin::ParamValue;
+
+        state
+            .params
+            .entry("play".into())
+            .or_insert(ParamValue::Bool(true));
+        state
+            .params
+            .entry("tail".into())
+            .or_insert(ParamValue::F32(pattern::DEFAULT_TAIL_MS));
+    }
+
     fn editor(&mut self, _: AsyncExecutor<Self>) -> Option<Self::Editor> {
         editor::create(Arc::clone(&self.controls), Arc::clone(&self.monitor))
     }

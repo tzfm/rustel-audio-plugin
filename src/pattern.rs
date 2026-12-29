@@ -9,6 +9,8 @@ use rustel_engine::{audio::MAX_ORBITS, transpiler::Language};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const SLOTS: usize = 16;
+pub(super) const NATURAL_TAIL: f32 = 8001.;
+pub(super) const DEFAULT_TAIL_MS: f32 = 100.;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Pattern {
@@ -109,6 +111,10 @@ pub(crate) struct Controls {
     pub bypass: BoolParam,
     #[id = "keys"]
     pub keys: IntParam,
+    #[id = "play"]
+    pub play: BoolParam,
+    #[id = "tail"]
+    pub tail: FloatParam,
     #[persist = "patterns"]
     pub bank: Bank,
     #[persist = "hydra-view"]
@@ -171,6 +177,38 @@ $: s("bd ~ bd ~").gain(0.65)"#;
                 },
             )
             .with_value_to_string(Arc::new(input_name)),
+            play: BoolParam::new("Play/Stop", true)
+                .with_value_to_string(Arc::new(|on| if on { "Play" } else { "Stop" }.into())),
+            tail: FloatParam::new(
+                "Tail",
+                DEFAULT_TAIL_MS,
+                FloatRange::Skewed {
+                    min: 0.,
+                    max: NATURAL_TAIL,
+                    factor: 1. / 3.,
+                },
+            )
+            .with_step_size(1.)
+            .with_value_to_string(Arc::new(|ms| {
+                if ms == NATURAL_TAIL {
+                    "∞".into()
+                } else {
+                    format!("{ms:.0} ms")
+                }
+            }))
+            .with_string_to_value(Arc::new(|text| {
+                let value = text.trim();
+                if value == "∞" || value.eq_ignore_ascii_case("inf") {
+                    Some(NATURAL_TAIL)
+                } else {
+                    value
+                        .trim_end_matches("ms")
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|ms| ms.is_finite() && (0.0..NATURAL_TAIL).contains(ms))
+                }
+            })),
             bank: Bank {
                 slots: Mutex::new(bank),
                 ..Bank::default()
@@ -250,6 +288,7 @@ pub(crate) struct Report {
 const UNAVAILABLE: u8 = 0;
 const READY: u8 = 1;
 const PREVIEWING: u8 = 2;
+const HOST: u8 = 3;
 
 #[derive(Default)]
 pub(crate) struct Monitor {
@@ -260,6 +299,8 @@ pub(crate) struct Monitor {
     pub report: Mutex<Report>,
     pub running: AtomicBool,
     pattern_preview: AtomicU8,
+    pub releasing: AtomicBool,
+    cut: AtomicBool,
     pub cycle: AtomicU64,
     pub bpm: AtomicU64,
     pub peaks: [AtomicU32; 2],
@@ -271,7 +312,26 @@ pub(crate) struct Monitor {
 
 impl Monitor {
     pub fn can_preview(&self) -> bool {
-        self.pattern_preview.load(Ordering::Relaxed) != UNAVAILABLE
+        matches!(
+            self.pattern_preview.load(Ordering::Relaxed),
+            READY | PREVIEWING
+        )
+    }
+
+    pub fn host_active(&self) -> bool {
+        self.pattern_preview.load(Ordering::Relaxed) == HOST
+    }
+
+    pub fn tailing(&self) -> bool {
+        self.releasing.load(Ordering::Relaxed)
+    }
+
+    pub fn cut_tail(&self) {
+        self.cut.store(true, Ordering::Release);
+    }
+
+    pub fn take_cut(&self) -> bool {
+        self.cut.swap(false, Ordering::AcqRel)
     }
 
     pub fn previewing(&self) -> bool {
@@ -302,17 +362,24 @@ impl Monitor {
         );
     }
 
-    pub fn set_preview_available(&self, available: bool) {
-        if available != self.can_preview() {
-            self.pattern_preview.store(
-                if available { READY } else { UNAVAILABLE },
-                Ordering::Relaxed,
-            );
-        }
+    pub fn transport(&self, host: bool, preview: bool) {
+        let next = if host {
+            HOST
+        } else if preview {
+            if self.can_preview() {
+                return;
+            }
+            READY
+        } else {
+            UNAVAILABLE
+        };
+        self.pattern_preview.store(next, Ordering::Relaxed);
     }
 
     pub fn stop(&self) {
-        self.set_preview_available(false);
+        self.transport(false, false);
+        self.releasing.store(false, Ordering::Relaxed);
+        self.cut.store(false, Ordering::Relaxed);
         self.running.store(false, Ordering::Relaxed);
         self.clear_peaks();
     }

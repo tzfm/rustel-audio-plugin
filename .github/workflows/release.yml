@@ -143,12 +143,12 @@ jobs:
           cat > notes.md <<'EOF'
           Download the ZIP for Windows x64, Linux x64 or universal macOS.
 
-          1. Quit your DAW and extract the ZIP.
-          2. Replace any previous copy of `Rustel.vst3` in your VST3 directory. On Windows this is now a single file. On Linux and macOS keep the bundle intact.
-          3. Reopen your DAW, rescan plugins and load rustel as an instrument.
+          1. Extract the ZIP.
+          2. Replace any previous copy of `Rustel.vst3` in your VST3 directory.
+          3. In your DAW, rescan plugins and load rustel as an instrument.
 
           [Audio and MIDI routing](https://github.com/tzfm/rustel-audio-plugin#stereo-outputs)
           EOF
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "rustel VST3 $GITHUB_REF_NAME" --notes-file notes.md "${flags[@]}" \
+            --title "rustel audio plugin $GITHUB_REF_NAME" --notes-file notes.md "${flags[@]}" \
             *.zip SHA256SUMS

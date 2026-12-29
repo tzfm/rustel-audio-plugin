@@ -5,7 +5,7 @@ mod permissions;
 use std::ops::Range;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -71,6 +71,7 @@ struct Link {
     ready: [ArrayQueue<Update>; SLOTS],
     retired: ArrayQueue<(Update, Option<Window>)>,
     stop: AtomicBool,
+    host_frames: Arc<AtomicU32>,
     requested: AtomicU64,
     completed: AtomicU64,
     failed: AtomicBool,
@@ -106,6 +107,7 @@ impl Worker {
             ready: std::array::from_fn(|_| ArrayQueue::new(1)),
             retired: ArrayQueue::new(SLOTS),
             stop: AtomicBool::new(false),
+            host_frames: Arc::default(),
             requested: AtomicU64::new(0),
             completed: AtomicU64::new(0),
             failed: AtomicBool::new(false),
@@ -120,6 +122,12 @@ impl Worker {
             link,
             handle: Some(handle),
         })
+    }
+
+    pub fn observe_block(&self, frames: u32) {
+        if frames > self.link.host_frames.load(Ordering::Relaxed) {
+            self.link.host_frames.store(frames, Ordering::Relaxed);
+        }
     }
 
     pub fn request(&self) -> u64 {
@@ -358,7 +366,7 @@ impl Compiler {
                     checked: source.clone(),
                     ..Feedback::default()
                 };
-                let result = self.prepare(&source, start..end, cps, &mut feedback, &link.stop);
+                let result = self.prepare(&source, start..end, cps, &mut feedback, link);
                 if result.is_err() && feedback.requests.is_empty() && self.manifests_pending() {
                     feedback.loading = true;
                 }
@@ -382,7 +390,7 @@ impl Compiler {
                         } else {
                             let mut fallback = Feedback::default();
                             let window = self
-                                .prepare(&playing, start..end, cps, &mut fallback, &link.stop)
+                                .prepare(&playing, start..end, cps, &mut fallback, link)
                                 .ok();
                             draft.loading |= fallback.loading;
                             window
@@ -462,7 +470,7 @@ impl Compiler {
         span: Range<i64>,
         cps: f64,
         feedback: &mut Feedback,
-        stop: &AtomicBool,
+        link: &Link,
     ) -> Result<Window, String> {
         let source = &*score.text;
         let language = score.language;
@@ -506,7 +514,7 @@ impl Compiler {
         self.session.take_diagnostics();
         let evaluated = self
             .session
-            .evaluate_playable_cancellable(source, language, stop);
+            .evaluate_playable_cancellable(source, language, &link.stop);
         permissions::refused_samples(
             &self.session.config().score_sample_access,
             &mut feedback.requests,
@@ -531,7 +539,7 @@ impl Compiler {
         let mut pitched = false;
         let mut csound_slots = [None; rustel_engine::audio::MAX_ORBITS];
         for cycle in span {
-            if stop.load(Ordering::Relaxed) {
+            if link.stop.load(Ordering::Relaxed) {
                 return Err("Stopped".into());
             }
             let begin = Fraction::new(i128::from(cycle), 1);
@@ -593,7 +601,8 @@ impl Compiler {
                         return Err("Permission needed".into());
                     }
                     if window.orchestra.is_none() {
-                        window.orchestra = Some(self.session.csound_window()?);
+                        window.orchestra =
+                            Some(self.session.csound_window(Arc::clone(&link.host_frames))?);
                     }
                     window.orchestra.as_ref()
                 } else {
