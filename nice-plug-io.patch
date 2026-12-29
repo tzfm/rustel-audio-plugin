@@ -1,0 +1,83 @@
+diff --git a/src/wrapper/clap/wrapper.rs b/src/wrapper/clap/wrapper.rs
+--- a/src/wrapper/clap/wrapper.rs
++++ b/src/wrapper/clap/wrapper.rs
+@@ -2063,5 +2063,5 @@
+                             {
+                                 let aux_input_idx = aux_input_no + aux_input_start_idx;
+-                                if aux_input_idx > process.audio_inputs_count as usize {
++                                if aux_input_idx >= process.audio_inputs_count as usize {
+                                     break;
+                                 }
+@@ -2087,5 +2087,5 @@
+                             {
+                                 let aux_output_idx = aux_output_no + aux_output_start_idx;
+-                                if aux_output_idx > process.audio_outputs_count as usize {
++                                if aux_output_idx >= process.audio_outputs_count as usize {
+                                     break;
+                                 }
+@@ -2138,4 +2138,9 @@
+                 if !transport_info.is_null() {
+                     let context = unsafe { &*transport_info };
++                    let offset = if transport_info == process.transport {
++                        block_start
++                    } else {
++                        block_start.saturating_sub(context.header.time as usize)
++                    };
+
+                     transport.playing = context.flags & CLAP_TRANSPORT_IS_PLAYING != 0;
+@@ -2157,10 +2162,10 @@
+                         // because we don't have any sample information.
+                         if P::SAMPLE_ACCURATE_AUTOMATION
+-                            && block_start > 0
++                            && offset > 0
+                             && (context.flags & CLAP_TRANSPORT_HAS_TEMPO != 0)
+                         {
+                             transport.pos_beats = Some(
+                                 beats
+-                                    + (block_start as f64 / sample_rate as f64 / 60.0
++                                    + (offset as f64 / sample_rate as f64 / 60.0
+                                         * context.tempo),
+                             );
+@@ -2172,17 +2177,8 @@
+                         let seconds = context.song_pos_seconds as f64 / CLAP_SECTIME_FACTOR as f64;
+
+-                        // Same here
+-                        if P::SAMPLE_ACCURATE_AUTOMATION
+-                            && block_start > 0
+-                            && (context.flags & CLAP_TRANSPORT_HAS_TEMPO != 0)
+-                        {
+-                            transport.pos_seconds =
+-                                Some(seconds + (block_start as f64 / sample_rate as f64));
+-                        } else {
+-                            transport.pos_seconds = Some(seconds);
+-                        }
++                        transport.pos_seconds = Some(seconds + offset as f64 / sample_rate as f64);
+                     }
+                     // TODO: CLAP does not mention whether this is behind a flag or not
+-                    if P::SAMPLE_ACCURATE_AUTOMATION && block_start > 0 {
++                    if P::SAMPLE_ACCURATE_AUTOMATION && offset > 0 {
+                         transport.bar_start_pos_beats = match transport.bar_start_pos_beats() {
+                             Some(updated) => Some(updated),
+@@ -2584,5 +2580,8 @@
+         match (is_input, is_main_port) {
+             (true, true) => strlcpy(&mut info.name, &current_audio_io_layout.main_input_name()),
+-            (false, true) => strlcpy(&mut info.name, &current_audio_io_layout.main_output_name()),
++            (false, true) => strlcpy(
++                &mut info.name,
++                current_audio_io_layout.names.main_output.unwrap_or("Output"),
++            ),
+             (true, false) => {
+                 let aux_input_idx = if has_main_input { index - 1 } else { index } as usize;
+diff --git a/src/wrapper/vst3/wrapper.rs b/src/wrapper/vst3/wrapper.rs
+--- a/src/wrapper/vst3/wrapper.rs
++++ b/src/wrapper/vst3/wrapper.rs
+@@ -243,5 +243,8 @@
+                         .map(NonZeroU32::get)
+                         .unwrap_or_default() as i32;
+-                    u16strlcpy(&mut info.name, &current_audio_io_layout.main_output_name());
++                    u16strlcpy(
++                        &mut info.name,
++                        current_audio_io_layout.names.main_output.unwrap_or("Output"),
++                    );
+
+                     kResultOk

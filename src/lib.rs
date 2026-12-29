@@ -155,6 +155,35 @@ impl Plugin for Rustel {
     }
 }
 
+impl ClapPlugin for Rustel {
+    const CLAP_ID: &'static str = "cc.rustel.clap";
+    const CLAP_DESCRIPTION: Option<&'static str> = Some("Live coding in your DAW");
+    const CLAP_MANUAL_URL: Option<&'static str> = Some(Self::URL);
+    const CLAP_SUPPORT_URL: Option<&'static str> =
+        Some(concat!(env!("CARGO_PKG_REPOSITORY"), "/issues"));
+    const CLAP_FEATURES: &'static [ClapFeature] = &[
+        ClapFeature::Instrument,
+        ClapFeature::Synthesizer,
+        ClapFeature::Sampler,
+    ];
+
+    fn remote_controls(&self, context: &mut impl RemoteControlsContext) {
+        let controls = &self.controls;
+        context.add_section("Rustel", |section| {
+            section.add_page("Performance", |page| {
+                page.add_param(&controls.pattern);
+                page.add_param(&controls.play);
+                page.add_param(&controls.tail);
+                page.add_param(&controls.gain);
+                page.add_param(&controls.sync);
+                page.add_param(&controls.tempo);
+                page.add_param(&controls.keys);
+                page.add_param(&controls.bypass);
+            });
+        });
+    }
+}
+
 impl Vst3Plugin for Rustel {
     const VST3_CLASS_ID: [u8; 16] = *b"tzfmRustelSynth1";
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[
@@ -166,3 +195,5 @@ impl Vst3Plugin for Rustel {
 
 #[cfg(not(rustel_max))]
 nice_export_vst3!(Rustel);
+#[cfg(not(rustel_max))]
+nice_export_clap!(Rustel);

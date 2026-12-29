@@ -42,6 +42,7 @@ collect('baseview', 'LICENSE-MIT');
 collect('egui-baseview', 'LICENSE-MIT');
 if (process.platform !== 'linux') collect('fragile', 'LICENSE');
 collect('rfd', 'LICENSE');
+collect('clap-sys', /^LICENSE-/);
 collect('vst3', /^LICENSE-/);
 append('max-sdk-base', join(root, 'target/max-sdk-base/LICENSE.md'));
 

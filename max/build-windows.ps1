@@ -50,7 +50,7 @@ $objects = @("$out/host.obj", "$out/panel.obj", "$mx/x64/MaxAPI.lib", "$msp/x64/
 $link = foreach ($item in $objects) { "-Clink-arg=$item" }
 cargo @build @link
 $exports = dumpbin.exe /nologo /exports $lib
-if (!($exports -match '\s+ext_main\s*$') -or ($exports -match '\s+GetPluginFactory\s*$')) {
+if (!($exports -match '\s+ext_main\s*$') -or ($exports -match '\s+(GetPluginFactory|clap_entry)(\s+DATA)?\s*$')) {
     throw 'Expected the Max external entry point.'
 }
 dumpbin.exe /nologo /dependents $lib

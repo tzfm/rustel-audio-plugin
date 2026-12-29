@@ -30,7 +30,7 @@ jobs:
           - runner: windows-2022
             platform: windows-x64
             archive: target/ableton-live/windows/rustel-Live-windows-x64.zip
-          - runner: macos-15
+          - runner: macos-26
             platform: macos-arm64
             archive: target/ableton-live/rustel-Live-arm64.zip
     steps:
@@ -43,6 +43,8 @@ jobs:
         run: ./max/build-windows.ps1
       - name: Build and test the Mac device
         if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '15.0'
         run: sh max/build.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

@@ -235,6 +235,7 @@ impl NiceEguiApp for Panel {
         });
         ctx.data_mut(|data| data.insert_temp(egui::Id::NULL, session));
         self.monitor.visuals.set_editor_open(true);
+        settings::reload();
         self.logo.reset(&self.monitor.visuals);
         self.hydra.clear_texture();
         self.preferences = None;
@@ -644,7 +645,12 @@ impl Panel {
         } else if self.monitor.tailing() {
             (p.accent, "Tail")
         } else if self.monitor.host_active() {
-            (p.muted, "Stopped")
+            let status = if self.controls.play.value() {
+                "Stopped"
+            } else {
+                "Play/Stop is off in the DAW"
+            };
+            (p.muted, status)
         } else {
             (p.green, "Ready")
         };

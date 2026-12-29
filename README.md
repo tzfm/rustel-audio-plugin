@@ -7,14 +7,14 @@
 
 ### Live coding in your DAW
 
-Write patterns in Strudel, Tidal, Mondo, mini-notation and SuperCollider with the VST3,
-or code right in Ableton Live with the Max for Live instrument.
+Write patterns in Strudel, Tidal, Mondo, mini-notation and SuperCollider with the VST3 or CLAP plugin.
+In Ableton Live, you can also code directly in the Max for Live instrument.
 
 [Download](https://github.com/tzfm/rustel-audio-plugin/releases) ·
 [Outputs](#stereo-outputs) · [Inputs](#live-input) · [MIDI](#midi) ·
 [Automation](#automation-and-rendering) · [Hydra](#hydra) · [Build](#build) · [Ableton Live](#ableton-live)
 
-<img src="docs/assets/rustel.gif" width="877" alt="rustel highlights the notes playing at 150 BPM as two orbit meters pulse and a red Hydra pattern moves beside the code.">
+<img src="docs/assets/rustel.gif" width="896" alt="rustel switches from Flux to Bloom at 150 BPM. Notes light up, a third orbit joins and Hydra changes from blue waves to a gold and pink kaleidoscope.">
 
 </div>
 
@@ -34,22 +34,22 @@ The **Max for Live** project includes an example Set and its own engine. It runs
 
 [Install and play](max/INSTALL.md) · [Build the device](max/README.md) · [Test notes](max/VERIFICATION.md)
 
-## Start playing with the VST3
+## Start playing with VST3 or CLAP
 
 1. Quit your DAW. Extract the ZIP for Windows x64, Linux x64 or universal macOS.
-2. Replace any previous `Rustel.vst3` in your VST3 directory with the extracted plugin. Keep Linux and macOS bundles intact.
+2. Put `Rustel.vst3` or `Rustel.clap` in the matching plugin directory. Keep bundles intact. Existing projects need the format they were saved with.
 3. Rescan plugins, load rustel as an instrument and start the DAW transport.
 
 Choose a language below the editor. Each pattern saves its language and last playable code.
 SuperCollider runs inside rustel, as a score or an inline `scd` block in Strudel.
 
-With the DAW stopped, click Play beside Cycle or press Ctrl+Enter (Cmd+Enter on macOS) to preview from cycle zero. Keep the audio engine on. DAW playback takes over automatically.
+With the DAW stopped, click Play beside Cycle or press Ctrl+Enter (Cmd+Enter on macOS) to preview from cycle zero. Keep the audio engine on. Stop lets the sound ring out. Press Stop again to cut the tail.
 
-During DAW playback, the same button and shortcut control Play/Stop. Stop lets the sound ring out. Press Stop again to cut it.
+Starting the DAW ends the preview and disables the preview controls. Automate Play/Stop in the DAW to start or stop the pattern on the timeline.
 
 The logo shows the left spectrum above the waveform and the right below. Bass is on the left.
 
-Format applies to selected Strudel statements or the whole pattern. Settings → General sets the theme and code size. Pick Theme default to follow each theme’s font. Edit while playing applies valid changes after a short pause in typing.
+Format applies to selected Strudel statements or the whole pattern. Settings → General previews your code font and size. Pick Theme default to follow each theme’s font. Edit while playing applies valid changes after a short pause in typing.
 
 ## Samples and permissions
 
@@ -71,6 +71,8 @@ Open Settings → Routing to see which orbits and MIDI channels the current patt
 | Orbit 1 | 5/6 |
 | Orbit 2 | 7/8 |
 | Orbits 3–15 | 9/10 through 33/34 |
+
+In Bitwig Studio, open the plugin’s multi-out chain selector and click Add Missing Chains. Mute Mix (1/2) when you mix the orbit chains separately.
 
 In REAPER, disable the rustel track’s Master send when mixing separate orbits to avoid doubling the signal. Set MIDI to None on audio sends.
 
@@ -115,6 +117,8 @@ note("~ f1 ~ f1").midichan(2).midi("ReaSynth")
 
 One cycle spans four quarter notes. Automate Pattern to switch among 16 slots on the DAW timeline. The new pattern starts at full level.
 
+In Bitwig Studio, open Remote Controls → Performance on the CLAP device for Pattern, Play/Stop, Tail, Output, Host sync, Tempo and MIDI input. Use the device power button for bypass.
+
 - Play/Stop turns pattern triggers on or off. Play resumes at the current DAW position. Stop sends MIDI note-offs.
 - Tail sets the fade for the outgoing sound at a stop or pattern change. Set it before the change. The default is 100 ms. Zero cuts with a short ramp. Turn past 8 seconds to ∞ for natural decay. Only the most recent tail plays.
 - Output sets the level of the mix and orbit outputs, including the tail.
@@ -133,7 +137,7 @@ If the host keeps the editor at a fixed size, use Settings → Hydra → Pop out
 
 ## Build
 
-Use Git Bash on Windows or a Unix shell. The first command fetches the pinned engine and VST3 wrapper and applies their patches. If you built an earlier version with a different `host-api.patch`, rename the generated `.rustel` directory first.
+Use Git Bash on Windows or a Unix shell. The first command fetches the pinned engine and plugin wrapper and applies their patches. If you built an earlier version with a different `host-api.patch`, rename the generated `.rustel` directory first.
 
 ```sh
 sh prepare.sh

@@ -1,6 +1,16 @@
 name: Release
 
 on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'Cargo.*'
+      - 'build.rs'
+      - 'prepare.sh'
+      - 'rust-toolchain.toml'
+      - '*.patch'
+      - 'licenses/**'
+      - '.github/workflows/release.yml'
   push:
     tags: ["v*"]
 
@@ -23,7 +33,7 @@ jobs:
             platform: windows-x64
           - runner: ubuntu-24.04
             platform: linux-x64
-          - runner: macos-15
+          - runner: macos-26
             platform: macos-universal
     env:
       ARCHIVE: Rustel-${{ matrix.platform }}.zip
@@ -39,7 +49,7 @@ jobs:
           sh prepare.sh
           package=$(cargo pkgid --locked)
           version=${package##*@}
-          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::Expected tag v$version"
             exit 1
           fi
@@ -73,9 +83,10 @@ jobs:
           Add-LicenseText egui-baseview LICENSE-MIT
           if (!$IsLinux) { Add-LicenseText fragile LICENSE }
           Add-LicenseText rfd LICENSE
+          Add-LicenseText clap-sys LICENSE-*
           Add-LicenseText vst3 LICENSE-*
 
-      - name: Build Windows VST3
+      - name: Build Windows plugins
         if: runner.os == 'Windows'
         run: |
           $env:CL = "/DNDEBUG"
@@ -83,38 +94,45 @@ jobs:
           cargo build --locked --release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item target/release/rustel_plugin.dll Rustel.vst3
-          Compress-Archive -Path Rustel.vst3,LICENSE.txt -DestinationPath $env:ARCHIVE
+          Copy-Item target/release/rustel_plugin.dll Rustel.clap
+          Compress-Archive -Path Rustel.vst3,Rustel.clap,LICENSE.txt -DestinationPath $env:ARCHIVE
 
-      - name: Build Linux VST3
+      - name: Build Linux plugins
         if: runner.os == 'Linux'
         run: |
           export CFLAGS="-ffile-prefix-map=$HOME=deps -ffile-prefix-map=$PWD=."
           export RUSTFLAGS="--remap-path-prefix=$HOME=deps --remap-path-prefix=$PWD=."
           cargo build --locked --release
           install -D target/release/librustel_plugin.so Rustel.vst3/Contents/x86_64-linux/Rustel.so
-          zip -qr "$ARCHIVE" Rustel.vst3 LICENSE.txt
+          cp target/release/librustel_plugin.so Rustel.clap
+          zip -qr "$ARCHIVE" Rustel.vst3 Rustel.clap LICENSE.txt
 
-      - name: Build universal macOS VST3
+      - name: Build universal macOS plugins
         if: runner.os == 'macOS'
         run: |
           export CFLAGS="-ffile-prefix-map=$HOME=deps -ffile-prefix-map=$PWD=."
           export RUSTFLAGS="--remap-path-prefix=$HOME=deps --remap-path-prefix=$PWD=."
           rustup target add x86_64-apple-darwin
           cargo build --locked --release --target aarch64-apple-darwin --target x86_64-apple-darwin
-          dir=Rustel.vst3/Contents
-          mkdir -p "$dir/MacOS"
-          lipo -create target/{aarch64,x86_64}-apple-darwin/release/librustel_plugin.dylib -output "$dir/MacOS/Rustel"
-          plist="$dir/Info.plist"
-          plutil -create xml1 "$plist"
-          plutil -insert CFBundleIdentifier -string cc.rustel.vst3 "$plist"
-          plutil -insert CFBundleName -string Rustel "$plist"
-          plutil -insert CFBundleExecutable -string Rustel "$plist"
-          plutil -insert CFBundlePackageType -string BNDL "$plist"
-          plutil -insert CFBundleShortVersionString -string "$BUNDLE_VERSION" "$plist"
-          plutil -insert CFBundleVersion -string "$BUNDLE_VERSION" "$plist"
-          codesign --force --sign - Rustel.vst3
-          codesign --verify --strict Rustel.vst3
-          zip -qr "$ARCHIVE" Rustel.vst3 LICENSE.txt
+          lipo -create target/{aarch64,x86_64}-apple-darwin/release/librustel_plugin.dylib -output Rustel
+          lipo Rustel -verify_arch arm64 x86_64
+          for format in vst3 clap; do
+            bundle="Rustel.$format"
+            dir="$bundle/Contents"
+            mkdir -p "$dir/MacOS"
+            cp Rustel "$dir/MacOS/Rustel"
+            plist="$dir/Info.plist"
+            plutil -create xml1 "$plist"
+            plutil -insert CFBundleIdentifier -string "cc.rustel.$format" "$plist"
+            plutil -insert CFBundleName -string Rustel "$plist"
+            plutil -insert CFBundleExecutable -string Rustel "$plist"
+            plutil -insert CFBundlePackageType -string BNDL "$plist"
+            plutil -insert CFBundleShortVersionString -string "$BUNDLE_VERSION" "$plist"
+            plutil -insert CFBundleVersion -string "$BUNDLE_VERSION" "$plist"
+            codesign --force --sign - "$bundle"
+            codesign --verify --strict "$bundle"
+          done
+          zip -qr "$ARCHIVE" Rustel.vst3 Rustel.clap LICENSE.txt
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -123,6 +141,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -131,7 +150,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           merge-multiple: true
-      - name: Publish VST3 bundles
+      - name: Publish plugins
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -144,7 +163,7 @@ jobs:
           Download the ZIP for Windows x64, Linux x64 or universal macOS.
 
           1. Extract the ZIP.
-          2. Replace any previous copy of `Rustel.vst3` in your VST3 directory.
+          2. Put `Rustel.vst3` or `Rustel.clap` in the matching plugin directory.
           3. In your DAW, rescan plugins and load rustel as an instrument.
 
           [Audio and MIDI routing](https://github.com/tzfm/rustel-audio-plugin#stereo-outputs)

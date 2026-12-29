@@ -33,6 +33,8 @@ if [ ! -f ".nice-plug/$crate.ready" ]; then
         touch "$crate.ready"
     )
 fi
-if ! git apply --directory=.nice-plug --reverse --check nice-plug.patch 2>/dev/null; then
-    git apply --directory=.nice-plug nice-plug.patch
-fi
+for patch in nice-plug.patch nice-plug-io.patch; do
+    if ! git apply --directory=.nice-plug --reverse --check "$patch" 2>/dev/null; then
+        git apply --directory=.nice-plug "$patch"
+    fi
+done

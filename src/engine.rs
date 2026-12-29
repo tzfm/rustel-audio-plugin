@@ -216,7 +216,7 @@ impl Draft {
 }
 
 fn run(rate: u32, controls: &Controls, monitor: &Monitor, link: &Link) {
-    let mut options = settings::current();
+    let mut options = settings::reload();
     while !link.stop.load(Ordering::Acquire) {
         match Compiler::new(rate, &options.library) {
             Ok(mut compiler) => {

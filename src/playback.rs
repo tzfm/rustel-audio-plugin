@@ -55,6 +55,12 @@ impl Clock {
             .filter(|v| v.is_finite() && v.abs() < 1e10)
             .or(next)
             .unwrap_or(0.);
+        let step = cps / f64::from(transport.sample_rate);
+        // CLAP rounds beat and second positions to fixed point at every block.
+        let start = match next {
+            Some(cycle) if timeline.is_none() && (start - cycle).abs() < step * 0.001 => cycle,
+            _ => start,
+        };
         // A tempo change can correct the beat position between contiguous audio blocks.
         let reset = match self {
             Self::Stopped => false,
@@ -62,7 +68,7 @@ impl Clock {
             Self::Host { .. } if !transport.playing => false,
             Self::Host { cycle, .. } => match timeline {
                 Some((sample, next)) => sample != next,
-                None => (start - cycle).abs() > cps / f64::from(transport.sample_rate) * 1.5,
+                None => (start - cycle).abs() > step * 1.5,
             },
         };
         (start, reset)

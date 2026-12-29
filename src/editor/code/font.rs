@@ -3,6 +3,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 
 use egui::{ComboBox, FontData, FontDefinitions, FontFamily, FontId, Ui};
 
+use super::{Language, Palette, highlight};
 use crate::settings::{CodeFont, Theme};
 
 const SIZES: std::ops::RangeInclusive<u8> = 11..=26;
@@ -134,7 +135,21 @@ pub(super) fn resolve(ui: &Ui, font: &CodeFont, theme: Theme) -> FontId {
     FontId::monospace(size)
 }
 
-pub(in crate::editor) fn picker(ui: &mut Ui, font: &mut CodeFont, theme: Theme) {
+pub(in crate::editor) fn picker(ui: &mut Ui, font: &mut CodeFont, theme: Theme, p: Palette) {
+    ui.horizontal(|ui| controls(ui, font, theme));
+    ui.add_space(5.);
+    let preview = highlight(
+        r#"note("c3 [eb3 g3]").lpf(1200)"#,
+        ui.available_width(),
+        p,
+        Language::Strudel,
+        None,
+        &resolve(ui, font, theme),
+    );
+    ui.add(egui::Label::new(preview).selectable(false));
+}
+
+fn controls(ui: &mut Ui, font: &mut CodeFont, theme: Theme) {
     let current = selected(font, theme).map_or("Hack", |face| face.name);
     ComboBox::from_id_salt("code-font")
         .width(136.)
@@ -150,7 +165,6 @@ pub(in crate::editor) fn picker(ui: &mut Ui, font: &mut CodeFont, theme: Theme) 
                 .clicked()
             {
                 font.family = None;
-                resolve(ui, font, theme);
             }
             let names = INSTALLED
                 .iter()
@@ -162,7 +176,6 @@ pub(in crate::editor) fn picker(ui: &mut Ui, font: &mut CodeFont, theme: Theme) 
                     .clicked()
                 {
                     font.family = Some(name.to_owned());
-                    resolve(ui, font, theme);
                 }
             }
         })

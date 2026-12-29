@@ -146,7 +146,14 @@ impl Code {
         let scroll_x = decor.settings.no_wrap;
         let mut layout = |ui: &Ui, buf: &dyn TextBuffer, width: f32| {
             let width = if scroll_x { f32::INFINITY } else { width };
-            let job = highlight(buf.as_str(), width, palette, decor, &font);
+            let job = highlight(
+                buf.as_str(),
+                width,
+                palette,
+                decor.language,
+                decor.error,
+                &font,
+            );
             ui.fonts_mut(|fonts| fonts.layout_job(job))
         };
         let output = ScrollArea::new([scroll_x, true])
@@ -401,20 +408,27 @@ fn format(source: &mut dyn TextBuffer, cursor: CCursorRange) -> Option<CCursorRa
     }
 }
 
-fn highlight(text: &str, width: f32, p: Palette, decor: &Decor<'_>, font: &FontId) -> LayoutJob {
+fn highlight(
+    text: &str,
+    width: f32,
+    p: Palette,
+    language: Language,
+    error: Option<&Range<usize>>,
+    font: &FontId,
+) -> LayoutJob {
     let mut job = LayoutJob {
         text: String::with_capacity(text.len()),
         keep_trailing_whitespace: true,
         ..Default::default()
     };
     job.wrap.max_width = width;
-    let error = decor.error.map(|span| {
+    let error = error.map(|span| {
         let from = text.floor_char_boundary(span.start.min(text.len().saturating_sub(1)));
         from..text.ceil_char_boundary(span.end.max(from + 1).min(text.len()))
     });
     let mut from = 0;
     loop {
-        let (length, color) = token(&text[from..], p, decor.language);
+        let (length, color) = token(&text[from..], p, language);
         let end = from + length;
         loop {
             let mut to = end;

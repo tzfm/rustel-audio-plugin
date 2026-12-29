@@ -4,7 +4,7 @@ use std::sync::{Arc, LazyLock, atomic::Ordering};
 
 use egui::{Button, ComboBox, Frame, Label, RichText, ScrollArea, Ui};
 
-use nice_plug::prelude::ParamSetter;
+use nice_plug::prelude::{ParamSetter, PluginApi};
 
 use super::{Palette, routing};
 use crate::pattern::{Controls, Hydra, Monitor};
@@ -88,7 +88,7 @@ impl Preferences {
     }
 
     pub fn new() -> Self {
-        let saved = settings::current();
+        let saved = settings::reload();
         Self {
             draft: (*saved).clone(),
             saved,
@@ -157,7 +157,7 @@ impl Preferences {
                     self.tab = Tab::About;
                 }
             } else if self.tab == Tab::About {
-                if about(ui, p) {
+                if about(ui, p, setter.raw_context.plugin_api()) {
                     self.tab = Tab::Licenses(0);
                 }
             } else if self.tab == Tab::Hydra {
@@ -226,10 +226,6 @@ impl Preferences {
                             ],
                         );
                     });
-                    display.horizontal(|ui| {
-                        option_label(ui, "Code font");
-                        super::code::font::picker(ui, &mut self.draft.code_font, self.draft.theme);
-                    });
                     input.checkbox(&mut self.draft.vim, "Vim keys");
                     input
                         .checkbox(&mut self.draft.live_edit, "Edit while playing")
@@ -237,14 +233,25 @@ impl Preferences {
                             "Apply valid edits after a short typing pause during playback.",
                         );
                 });
+                ui.horizontal_top(|ui| {
+                    option_label(ui, "Code font");
+                    ui.vertical(|ui| {
+                        super::code::font::picker(
+                            ui,
+                            &mut self.draft.code_font,
+                            self.draft.theme,
+                            p,
+                        );
+                    });
+                });
                 self.apply();
             }
         });
     }
 }
 
-fn about(ui: &mut Ui, p: Palette) -> bool {
-    let caption = |text| RichText::new(text).size(11.5).color(p.muted);
+fn about(ui: &mut Ui, p: Palette, api: PluginApi) -> bool {
+    let caption = |text: &str| RichText::new(text).size(11.5).color(p.muted);
     ui.add_space(4.);
     ui.spacing_mut().interact_size.y = 22.;
     ui.horizontal(|ui| {
@@ -253,7 +260,7 @@ fn about(ui: &mut Ui, p: Palette) -> bool {
         ui.label(caption("audio software and experiments"));
     });
     ui.horizontal(|ui| {
-        ui.label(caption("rustel VST3"));
+        ui.label(caption(&format!("rustel {api}")));
         ui.label(caption(concat!("v", env!("CARGO_PKG_VERSION"))));
         ui.add(Button::new(caption("Licenses").color(p.accent)).frame(false))
             .clicked()
@@ -295,7 +302,8 @@ fn licenses(ui: &mut Ui, index: &mut usize) -> bool {
 }
 
 fn option_label(ui: &mut Ui, label: &str) {
-    ui.allocate_ui(egui::vec2(80., 28.), |ui| {
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(egui::vec2(80., 28.), layout, |ui| {
         ui.set_min_width(80.);
         ui.strong(label);
     });

@@ -308,14 +308,28 @@ fn path() -> Result<PathBuf, String> {
 }
 
 // Project state must never grant file or network access.
-static GLOBAL: LazyLock<RwLock<Arc<Settings>>> = LazyLock::new(|| {
-    let saved = path()
-        .ok()
-        .and_then(|file| fs::read(file).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    RwLock::new(Arc::new(saved))
-});
+static GLOBAL: LazyLock<RwLock<Arc<Settings>>> = LazyLock::new(RwLock::default);
+
+fn refresh(stored: &mut Arc<Settings>, file: &Path) -> Result<(), String> {
+    let mut saved: Settings = match fs::read(file) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+        Err(e) => return Err(e.to_string()),
+    };
+    saved.rejected.clone_from(&stored.rejected);
+    if saved != **stored {
+        *stored = Arc::new(saved);
+    }
+    Ok(())
+}
+
+pub(crate) fn reload() -> Arc<Settings> {
+    let mut stored = GLOBAL.write().expect("settings");
+    if let Ok(file) = path() {
+        let _ = refresh(&mut stored, &file);
+    }
+    Arc::clone(&stored)
+}
 
 pub(crate) fn current() -> Arc<Settings> {
     Arc::clone(&GLOBAL.read().expect("settings"))
@@ -325,12 +339,20 @@ pub(crate) fn save(previous: &Settings, next: Settings) -> Result<(), String> {
     next.library.config(48_000)?;
     let file = path()?;
     let bytes = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
-    let mut stored = GLOBAL.write().expect("settings");
-    if stored.as_ref() != previous {
-        return Err("Settings changed in another instance. Reopen settings.".into());
-    }
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    }
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(file.with_extension("lock"))
+        .map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|e| e.to_string())?;
+    let mut stored = GLOBAL.write().expect("settings");
+    refresh(&mut stored, &file)?;
+    if stored.as_ref() != previous {
+        return Err("Settings changed in another instance. Reopen settings.".into());
     }
     replace_file_bytes(&file, "plugin", &bytes).map_err(|e| e.to_string())?;
     *stored = Arc::new(next);

@@ -39,8 +39,8 @@ Run `gh release view "$tag"` and check for `SHA256SUMS` and these archives.
 - `Rustel-linux-x64.zip`
 - `Rustel-macos-universal.zip`
 
-Check that each ZIP opens directly to `Rustel.vst3` and `LICENSE.txt`.
-Windows uses a single plugin file. Linux and macOS use bundles.
+Check that each ZIP opens directly to `Rustel.vst3`, `Rustel.clap` and `LICENSE.txt`.
+Keep both macOS bundles and the Linux VST3 bundle intact.
 
 ## Add the Max for Live projects
 
@@ -50,7 +50,7 @@ Sets in Live on Windows x64 and Apple silicon. Check stopped preview, disabled
 preview during playback, editing and recall, looping, MIDI, freeze and export.
 See [Live verification](max/VERIFICATION.md).
 
-After the VST3 release is available, download the successful Max run for the
+After the plugin release is available, download the successful Max run for the
 exact tag and attach the projects with their own checksums.
 
 ```sh
@@ -63,5 +63,5 @@ cp "$dir"/rustel-Live-*/*.zip "$dir/"
 gh release upload "$tag" "$dir"/rustel-Live-arm64.zip "$dir"/rustel-Live-windows-x64.zip "$dir"/Max-SHA256SUMS
 ```
 
-Keep the release ZIPs separate from the VST3 archives. Link the
+Keep the Max for Live ZIPs separate from the plugin archives. Link the
 [Max for Live install guide](max/INSTALL.md) in the release notes.

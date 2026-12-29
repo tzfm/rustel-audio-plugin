@@ -147,15 +147,7 @@ pub(super) fn show(
     for xx in [x + 185., meter - 222.] {
         ui.painter().vline(xx, y - 15.0..=y + 15., (1., p.edge));
     }
-    transport(
-        ui,
-        pos2(x + 218., y),
-        params,
-        setter,
-        monitor,
-        transport_pressed,
-        p,
-    );
+    transport(ui, pos2(x + 218., y), monitor, transport_pressed, p);
     let start = x + 248.;
     let end = meter - 242.;
     let cycle = monitor.position();
@@ -246,32 +238,16 @@ pub(super) fn shortcut(ui: &Ui) -> bool {
     })
 }
 
-fn transport(
-    ui: &mut Ui,
-    center: egui::Pos2,
-    params: &Controls,
-    setter: &ParamSetter<'_>,
-    monitor: &Monitor,
-    pressed: bool,
-    p: Palette,
-) {
-    let tailing = monitor.tailing();
-    let host = monitor.host_active();
-    let available = tailing || host || monitor.can_preview();
-    let playing = if host {
-        params.play.value()
-    } else {
-        monitor.previewing()
-    };
+fn transport(ui: &mut Ui, center: egui::Pos2, monitor: &Monitor, pressed: bool, p: Palette) {
+    let available = monitor.can_preview();
+    let tailing = available && monitor.tailing();
+    let playing = monitor.previewing();
     let name = if tailing {
         "Cut tail"
+    } else if playing {
+        "Stop preview"
     } else {
-        match (host, playing) {
-            (true, true) => "Stop pattern",
-            (true, false) => "Play pattern",
-            (false, true) => "Stop preview",
-            (false, false) => "Preview pattern",
-        }
+        "Preview pattern"
     };
     let rect = Rect::from_center_size(center, Vec2::splat(32.));
     let mut area = super::child(ui, rect);
@@ -319,8 +295,6 @@ fn transport(
     if available && (pressed || response.clicked()) {
         if tailing {
             monitor.cut_tail();
-        } else if host {
-            set(setter, &params.play, !playing);
         } else {
             monitor.toggle_preview();
         }
@@ -329,7 +303,11 @@ fn transport(
         .on_hover_ui(|ui| {
             ui.label(format!("{name}  {}", ui.ctx().format_shortcut(&TRANSPORT)));
         })
-        .on_disabled_hover_text("Playback unavailable");
+        .on_disabled_hover_text(if monitor.host_active() {
+            "Stop the DAW to preview"
+        } else {
+            "Preview unavailable"
+        });
 }
 
 fn knob(ui: &mut Ui, center: egui::Pos2, param: &FloatParam, setter: &ParamSetter<'_>, p: Palette) {

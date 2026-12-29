@@ -39,13 +39,13 @@ impl Display {
     pub fn sync(&mut self, track: &str, controls: &Arc<Controls>, monitor: &Arc<Monitor>) {
         let mode = controls.hydra();
         let floating = mode == Hydra::Floating;
-        let docked = mode == Hydra::Docked && self.rack.is_open();
+        let closed = matches!(self.rack, dock::Rack::Closed);
         if floating {
             monitor.visuals.show(640, 360);
-        } else if !docked {
+        } else if closed {
             monitor.visuals.hide();
         }
-        if !docked {
+        if floating || closed {
             self.clear_texture();
         }
         if !floating {
