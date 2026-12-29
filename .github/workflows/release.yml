@@ -186,19 +186,12 @@ jobs:
             flags+=(--prerelease)
           fi
           cat > notes.md <<'EOF'
-          Download and extract the ZIP for Windows x64, Linux x64 or universal macOS.
+          Extract the ZIP for your platform. The macOS plugins are universal. The Live device runs on Windows x64 and Apple silicon.
 
-          ### VST3 and CLAP
+          - Copy `Rustel.vst3` or `Rustel.clap` to the matching plugin folder and rescan.
+          - For Max for Live, copy `Max for Live/Devices` to your Live 12 User Library. Drag `rustel.amxd` onto a MIDI track.
 
-          Copy `VST3/Rustel.vst3` or `CLAP/Rustel.clap` to the matching plugin folder. Rescan plugins in your DAW.
-
-          ### Max for Live
-
-          Use Live 12 with Max for Live on Windows x64 or Apple silicon. Open the “Max for Live” folder and double-click the file named “rustel Example.als”.
-
-          To use rustel in another Set, copy the entire `Devices` folder to your User Library. Drag `rustel.amxd` onto a MIDI track.
-
-          [Audio and MIDI routing](https://github.com/tzfm/rustel-audio-plugin#stereo-outputs) · [Live setup](https://github.com/tzfm/rustel-audio-plugin/blob/main/max/INSTALL.md)
+          [Routing](https://github.com/tzfm/rustel-audio-plugin#stereo-outputs) · [Live guide](https://github.com/tzfm/rustel-audio-plugin/blob/main/max/INSTALL.md)
           EOF
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "rustel audio plugin $GITHUB_REF_NAME" --notes-file notes.md "${flags[@]}" \

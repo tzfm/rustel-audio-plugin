@@ -21,7 +21,7 @@ mkdir -p "$stage/$project/Ableton Project Info"
 node max/device/build.mjs "$stage/$project/Devices"
 cp -R "$out/native/rustel.player~.mxo" "$stage/$project/Devices/"
 node max/notices.mjs "$stage/$project"
-cp "max/example/rustel Example.als" max/INSTALL.md "$stage/$project/"
+cp "max/example/rustel Example.als" max/INSTALL.txt "$stage/$project/"
 codesign --verify --strict "$stage/$project/Devices/rustel.player~.mxo"
 (cd "$stage" && zip -Xqr rustel-Live-arm64.zip "$project")
 mv "$stage/rustel-Live-arm64.zip" "$out/"

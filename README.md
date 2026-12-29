@@ -30,7 +30,7 @@ Drop `rustel.amxd` on a MIDI track and click the skull to open the resizable edi
 
 Preview a pattern while Live is stopped, then hit Space to bring in the rest of the Set. Automate up to 16 patterns and mix individual orbits on separate tracks.
 
-The Windows x64 and macOS ZIPs include a Max for Live folder. Use Live 12 with Max for Live on Windows x64 or Apple silicon. Copy the entire `Devices` folder into your User Library and drag `rustel.amxd` onto a MIDI track. The Windows build still needs a test inside Live.
+For Live 12 on Windows x64 or Apple silicon, copy the whole `Max for Live/Devices` folder to your User Library. The Windows build still needs a test inside Live.
 
 [Install and play](max/INSTALL.md) · [Build the device](max/README.md) · [Test notes](max/VERIFICATION.md)
 

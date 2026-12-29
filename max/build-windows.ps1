@@ -62,7 +62,7 @@ try {
     New-Item -ItemType Directory "$project/Ableton Project Info" | Out-Null
     node max/device/build.mjs "$project/Devices" windows-x64
     Copy-Item $lib "$project/Devices/rustel.player~.mxe64"
-    Copy-Item 'max/example/rustel Example.als', 'max/INSTALL.md' $project
+    Copy-Item 'max/example/rustel Example.als', 'max/INSTALL.txt' $project
     node max/notices.mjs $project
     [IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path $stage).Path, "$stage.zip")
     Move-Item -Force "$stage.zip" $zip

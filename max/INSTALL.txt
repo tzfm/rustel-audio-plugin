@@ -1,0 +1,4 @@
+1. Copy the whole Devices folder to your Ableton Live User Library.
+2. Drag rustel.amxd from that folder onto a MIDI track.
+
+To try the example, double-click "rustel Example.als" and press Space.
