@@ -3,6 +3,7 @@ name: Release
 on:
   pull_request:
     paths:
+      - 'max/**'
       - 'src/**'
       - 'Cargo.*'
       - 'build.rs'
@@ -10,6 +11,8 @@ on:
       - 'rust-toolchain.toml'
       - '*.patch'
       - 'licenses/**'
+      - '.github/scripts/package.py'
+      - '.github/workflows/max-live.yml'
       - '.github/workflows/release.yml'
   push:
     tags: ["v*"]
@@ -141,17 +144,39 @@ jobs:
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error
 
+  max-live:
+    uses: ./.github/workflows/max-live.yml
+
+  package:
+    name: Package platform archives
+    needs: [build, max-live]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: incoming
+          merge-multiple: true
+      - run: python3 .github/scripts/package.py incoming dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: platform-archives
+          path: dist/*.zip
+          if-no-files-found: error
+
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: package
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          merge-multiple: true
-      - name: Publish plugins
+          name: platform-archives
+      - name: Publish platform archives
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -161,13 +186,19 @@ jobs:
             flags+=(--prerelease)
           fi
           cat > notes.md <<'EOF'
-          Download the ZIP for Windows x64, Linux x64 or universal macOS.
+          Download and extract the ZIP for Windows x64, Linux x64 or universal macOS.
 
-          1. Extract the ZIP.
-          2. Put `Rustel.vst3` or `Rustel.clap` in the matching plugin directory.
-          3. In your DAW, rescan plugins and load rustel as an instrument.
+          ### VST3 and CLAP
 
-          [Audio and MIDI routing](https://github.com/tzfm/rustel-audio-plugin#stereo-outputs)
+          Copy `VST3/Rustel.vst3` or `CLAP/Rustel.clap` to the matching plugin folder. Rescan plugins in your DAW.
+
+          ### Max for Live
+
+          Use Live 12 with Max for Live on Windows x64 or Apple silicon. Open the “Max for Live” folder and double-click the file named “rustel Example.als”.
+
+          To use rustel in another Set, copy the entire `Devices` folder to your User Library. Drag `rustel.amxd` onto a MIDI track.
+
+          [Audio and MIDI routing](https://github.com/tzfm/rustel-audio-plugin#stereo-outputs) · [Live setup](https://github.com/tzfm/rustel-audio-plugin/blob/main/max/INSTALL.md)
           EOF
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "rustel audio plugin $GITHUB_REF_NAME" --notes-file notes.md "${flags[@]}" \

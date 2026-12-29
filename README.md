@@ -30,14 +30,14 @@ Drop `rustel.amxd` on a MIDI track and click the skull to open the resizable edi
 
 Preview a pattern while Live is stopped, then hit Space to bring in the rest of the Set. Automate up to 16 patterns and mix individual orbits on separate tracks.
 
-The **Max for Live** project includes an example Set and its own engine. It runs on Apple silicon and Windows x64 with Live 12 and Max for Live. The Windows build still needs a test inside Live.
+The Windows x64 and macOS ZIPs include a Max for Live folder. Use Live 12 with Max for Live on Windows x64 or Apple silicon. Copy the entire `Devices` folder into your User Library and drag `rustel.amxd` onto a MIDI track. The Windows build still needs a test inside Live.
 
 [Install and play](max/INSTALL.md) · [Build the device](max/README.md) · [Test notes](max/VERIFICATION.md)
 
 ## Start playing with VST3 or CLAP
 
 1. Quit your DAW. Extract the ZIP for Windows x64, Linux x64 or universal macOS.
-2. Put `Rustel.vst3` or `Rustel.clap` in the matching plugin directory. Keep bundles intact. Existing projects need the format they were saved with.
+2. Copy `VST3/Rustel.vst3` or `CLAP/Rustel.clap` to the matching plugin directory. Keep bundles intact. Existing projects need the format they were saved with.
 3. Rescan plugins, load rustel as an instrument and start the DAW transport.
 
 Choose a language below the editor. Each pattern saves its language and last playable code.

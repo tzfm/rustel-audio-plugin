@@ -1,10 +1,10 @@
 # rustel for Max for Live
 
-Choose **Windows x64** or **Apple silicon** and extract the whole project. Use Live 12 with Max for Live enabled. The instrument includes a native Max external and runs without the VST3 or a separate Max install. On Windows, install the Microsoft Visual C++ x64 runtime if missing. Windows N also needs the Media Feature Pack. The Mac build is ad hoc signed.
+Extract the Windows x64 or macOS ZIP and open the “Max for Live” folder. Use Live 12 with Max for Live enabled. On Mac, the device requires Apple silicon. The instrument runs without the VST3 or CLAP plugin or a separate Max install. On Windows, install the Microsoft Visual C++ x64 runtime if missing. Windows N also needs the Media Feature Pack. The Mac build is ad hoc signed.
 
 Use **Ctrl** on Windows wherever **⌘** appears below.
 
-1. Open **rustel Example.als** and press **Space**. The two-bar loop runs at 150 BPM. The empty Arrangement clip marks the render range. The code produces the notes.
+1. Double-click the file named “rustel Example.als” and press Space. The two-bar loop runs at 150 BPM. The empty Arrangement clip marks the render range. The code produces the notes.
 2. With Live stopped, press the device's **Play** to preview from the beginning. **Stop** lets the sound ring out according to **Tail**. Click **Cut** during the release to silence it. When Live plays, both preview buttons and the preview shortcut are disabled. Stopping Live leaves preview off.
 3. Pick **Pattern** 1–16. Click a note to edit it. The skull, rustel logo and arrow all open and close the same editor. Drag the top edge to resize the editor above the device. It covers part of Live while open. Scroll with the wheel or trackpad, use **⌘ +** and **⌘ −** for text size, and **⌘ Return** to preview or stop. Pause for about two seconds to hear your changes. The last valid pattern keeps playing while you type or fix an error. Press **Esc** to close, then save the Set.
 4. The compact score scrolls with the wheel, arrows or scrollbar. Manual scrolling pauses event following until playback or pattern changes.

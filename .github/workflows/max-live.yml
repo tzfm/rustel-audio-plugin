@@ -1,18 +1,7 @@
 name: Max for Live
 
 on:
-  pull_request:
-    paths:
-      - 'max/**'
-      - 'src/**'
-      - 'Cargo.*'
-      - 'build.rs'
-      - 'prepare.sh'
-      - 'rust-toolchain.toml'
-      - '*.patch'
-      - '.github/workflows/max-live.yml'
-  push:
-    tags: ['v*']
+  workflow_call:
   workflow_dispatch:
 
 permissions:
