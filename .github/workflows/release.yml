@@ -2,18 +2,6 @@ name: Release
 
 on:
   pull_request:
-    paths:
-      - 'max/**'
-      - 'src/**'
-      - 'Cargo.*'
-      - 'build.rs'
-      - 'prepare.sh'
-      - 'rust-toolchain.toml'
-      - '*.patch'
-      - 'licenses/**'
-      - '.github/scripts/package.py'
-      - '.github/workflows/max-live.yml'
-      - '.github/workflows/release.yml'
   push:
     tags: ["v*"]
 
@@ -25,8 +13,35 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # A workflow path filter would leave the required check pending on docs changes.
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.diff.outputs.build }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          build=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            changed=$(git diff --name-only --no-renames "$BASE_SHA" HEAD -- \
+              max/ src/ ':(glob)Cargo.*' build.rs prepare.sh rust-toolchain.toml \
+              ':(glob)*.patch' LICENSE licenses/ .github/scripts/package.py \
+              .github/workflows/max-live.yml .github/workflows/release.yml)
+            if [[ -z "$changed" ]]; then build=false; fi
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build ${{ matrix.platform }}
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -145,6 +160,8 @@ jobs:
           if-no-files-found: error
 
   max-live:
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
     uses: ./.github/workflows/max-live.yml
 
   package:
@@ -165,6 +182,30 @@ jobs:
           name: platform-archives
           path: dist/*.zip
           if-no-files-found: error
+
+  result:
+    name: CI result
+    if: always() && github.event_name == 'pull_request'
+    needs: [changes, build, max-live, package]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check plugin builds and packaging
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          BUILD: ${{ needs.changes.outputs.build }}
+          PLUGINS: ${{ needs.build.result }}
+          LIVE: ${{ needs.max-live.result }}
+          PACKAGE: ${{ needs.package.result }}
+        run: |
+          test "$CHANGES" = success
+          case "$BUILD" in
+            true) expected=success ;;
+            false) expected=skipped ;;
+            *) exit 1 ;;
+          esac
+          test "$PLUGINS" = "$expected"
+          test "$LIVE" = "$expected"
+          test "$PACKAGE" = "$expected"
 
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
